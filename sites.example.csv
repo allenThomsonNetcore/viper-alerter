@@ -25,5 +25,5 @@ ss-unbxd-TradeTools-Prod30861638503743,au,59 */3 * * *,120,v1,bigcommerce
 ss-unbxd-prod-supertails43231684495044,sg,6 */4 * * *,120,v1,shopify
 ss-unbxd-prod-doctoroncall41531679484943,sg,*/30 * * * *,120,v1,shopify
 ss-unbxd-aapac-prod-BigCaring-estore69661758605138,sg,0 */1 * * *,120,v1,shopify
-ss-unbxd-ganz-Zamelsprod18071751637447,anz-gcp,0 */1 * * *,120,v1,shopify
+ss-unbxd-ganz-Zamelsprod18071751637447,anz-gcp,*/30 * * * *,60,v1,shopify
 ss-unbxd-aanz-prod-emraldlabs12271726723097,au,52 */3 * * *,120,v1,shopify
