@@ -483,23 +483,27 @@ def _short_cron(expression: str) -> str:
     return f"`{expression}`"
 
 
-def _live_text(snapshot: dict[str, Any], cron: str, now: datetime) -> str:
-    """One feed on one line: emoji, API status and code, then (when, schedule)."""
+def _feed_status(snapshot: dict[str, Any]) -> str:
+    """Emoji, API status and code, e.g. ':red_circle: FAILED 400'."""
     if snapshot.get("error"):
-        status = ":warning: unavailable"
-    else:
-        code = snapshot.get("code")
-        status = (f"{LIVE_EMOJI.get(snapshot.get('state'), ':white_circle:')} "
-                  f"{snapshot.get('api_status') or 'no status'}{f' {code}' if code is not None else ''}")
-    when = ""
+        return ":warning: API unavailable"
+    code = snapshot.get("code")
+    return (f"{LIVE_EMOJI.get(snapshot.get('state'), ':white_circle:')} "
+            f"{snapshot.get('api_status') or 'no status'}{f' {code}' if code is not None else ''}")
+
+
+def _feed_when(snapshot: dict[str, Any], cron: str, now: datetime) -> list[str]:
+    """When the newest entry happened (time if today, date if older) and the schedule."""
+    parts = []
     try:
         moment = datetime.fromtimestamp(float(snapshot.get("timestamp_ms")) / 1000, timezone.utc).astimezone(IST)
         same_day = moment.date() == now.astimezone(IST).date()
-        when = (f"{moment:%I:%M %p}".lstrip("0") if same_day else f"{moment.day} {moment:%b}")
+        parts.append(f"{moment:%I:%M %p}".lstrip("0") if same_day else f"{moment.day} {moment:%b}")
     except (TypeError, ValueError, OverflowError, OSError):
         pass
-    details = ", ".join(part for part in (when, _short_cron(cron)) if part)
-    return f"{status} ({details})" if details else status
+    if cron:
+        parts.append(_short_cron(cron))
+    return parts
 
 
 def _cached_live_overview(cfg) -> dict[str, Any]:
@@ -524,20 +528,31 @@ def _app_home_loading_view() -> dict[str, Any]:
 
 GROUP_EMOJI = {"attention": ":red_circle:", "indexing": ":large_yellow_circle:",
                "success": ":large_green_circle:", "no_status": ":white_circle:"}
-SECTION_TEXT_LIMIT = 2900  # Slack allows 3000 characters per section
+FIELDS_PER_SECTION = 10  # Slack's limit for section fields; shown as two columns
+SITE_KEY_PREFIX = "ss-unbxd-"
 
 
-def _app_home_line(row: dict[str, Any], now: datetime) -> str:
-    """One line per site: key linked to its status API, region, then Full and (if any) Delta."""
-    line = (f"*<{row['status_url']}|{row['site_key']}>*  ·  {row['region']}  —  "
-            f"Full {_live_text(row, row.get('cron', ''), now)}")
+def _display_name(site_key: str) -> str:
+    """Shorter label for Slack; the link still points at the full site key's API."""
+    return site_key[len(SITE_KEY_PREFIX):] if site_key.startswith(SITE_KEY_PREFIX) else site_key
+
+
+def _app_home_field(row: dict[str, Any], group: str, now: datetime) -> str:
+    """One site as a small card: linked name, then region, (status), time and schedule, then delta if any."""
+    details = [row["region"]]
+    if group != "success" or row.get("error"):
+        details.append(_feed_status(row))
+    details += _feed_when(row, row.get("cron", ""), now)
+    lines = [f"*<{row['status_url']}|{_display_name(row['site_key'])}>*", "  ·  ".join(details)]
     if row.get("delta"):
-        line += f"  ·  <{row['delta']['status_url']}|Delta> {_live_text(row['delta'], row.get('delta_cron', ''), now)}"
-    return line
+        delta = row["delta"]
+        lines.append("  ·  ".join([f"<{delta['status_url']}|Delta> {_feed_status(delta)}",
+                                   *_feed_when(delta, row.get("delta_cron", ""), now)]))
+    return "\n".join(lines)
 
 
 def _app_home_view(overview: dict[str, Any], dashboard_url: str) -> dict[str, Any]:
-    """Block Kit view for the Slack Home tab: one line per site, grouped by live status."""
+    """Block Kit view for the Slack Home tab: sites as a two-column grid, grouped by live status."""
     rows = overview["rows"]
     fetched_at = datetime.fromisoformat(overview["refreshed_at"])
     blocks: list[dict[str, Any]] = [
@@ -556,16 +571,12 @@ def _app_home_view(overview: dict[str, Any], dashboard_url: str) -> dict[str, An
         if not members:
             continue
         blocks.append({"type": "divider"})
-        text = f"{GROUP_EMOJI[group]}  *{LIVE_LABELS[group]}  ·  {len(members)}*"
-        for row in members:
-            line = _app_home_line(row, fetched_at)
-            if len(text) + len(line) + 1 > SECTION_TEXT_LIMIT:
-                blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": text}})
-                text = line
-            else:
-                text += "\n" + line
-        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": text}})
-    if len(blocks) > 100:  # Slack's limit per Home view; only reachable with many hundreds of sites
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text":
+            f"{GROUP_EMOJI[group]}  *{LIVE_LABELS[group]}*  ·  {len(members)}"}})
+        fields = [{"type": "mrkdwn", "text": _app_home_field(row, group, fetched_at)} for row in members]
+        for start in range(0, len(fields), FIELDS_PER_SECTION):
+            blocks.append({"type": "section", "fields": fields[start:start + FIELDS_PER_SECTION]})
+    if len(blocks) > 100:  # Slack's limit per Home view; only reachable with several hundred sites
         blocks = blocks[:99] + [{"type": "context", "elements": [{"type": "mrkdwn", "text":
                                  "More sites on the dashboard's Live status page."}]}]
     if not rows:
