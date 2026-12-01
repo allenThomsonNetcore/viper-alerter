@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Settings · Viper Keeper{% endblock %}
+{% block content %}
+<main class="wrap">
+  <section class="heading">
+    <div class="heading-text">
+      <h1>Alert recipients</h1>
+      <p class="heading-sub">Shopify and BigCommerce sites alert Commerce. Enrichment sites alert Enrichment. Every alert goes to every address, user and channel in its group.</p>
+    </div>
+  </section>
+
+  <form action="/notification-groups" method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="groups">
+      {% for key, title, sub in [('commerce', 'Commerce', 'Shopify and BigCommerce sites'), ('enrichment', 'Enrichment', 'Enrichment sites')] %}
+      {% set group = group_settings.get(key, {}) %}
+      <fieldset class="panel">
+        <legend><h2>{{ title }}</h2><span>{{ sub }}</span></legend>
+        <label class="field" for="{{ key }}-emails">Email addresses<input id="{{ key }}-emails" name="{{ key }}_emails" value="{{ (group.get('email_recipients') or [])|join(', ') }}" placeholder="ops@example.com, owner@example.com"><small>Separate with commas.</small></label>
+        <label class="field" for="{{ key }}-users">Slack users, by member ID<input id="{{ key }}-users" name="{{ key }}_slack" value="{{ (group.get('slack_recipients') or [])|join(', ') }}" placeholder="U0123ABCD"><small>Each gets a direct message. In Slack: profile, More, Copy member ID.</small></label>
+        <label class="field" for="{{ key }}-channels">Slack channels, by channel ID<input id="{{ key }}-channels" name="{{ key }}_slack_channels" value="{{ (group.get('slack_channels') or [])|join(', ') }}" placeholder="C0123ABCD"><small>In Slack: channel name, About tab. Invite the Viper bot to each channel.</small></label>
+      </fieldset>
+      {% endfor %}
+    </div>
+    <div class="form-actions"><button class="button button-primary" type="submit">Save recipients</button></div>
+  </form>
+
+  <section class="section two-col">
+    <div>
+      <h2>Slack delivery</h2>
+      <p class="heading-sub" style="margin:6px 0 18px">Set in Render environment variables.</p>
+      <dl class="facts">
+        <dt>Alert channel</dt><dd>{{ alert_channel }}{% if alert_channel == 'email' %} <span class="muted">(Slack recipients are skipped)</span>{% endif %}</dd>
+        <dt>Bot token</dt><dd>{% if slack_bot_configured %}<span class="status s-ok">Set</span>{% else %}<span class="status s-bad">Missing</span>{% endif %}</dd>
+        <dt>Fallback channels</dt><dd>{% if fallback_channels %}{{ fallback_channels|join(', ') }}{% else %}<span class="muted">None</span>{% endif %}</dd>
+        <dt>Version</dt><dd>{{ app_version }}{% if app_commit %} <span class="muted">commit {{ app_commit }}</span>{% endif %}</dd>
+      </dl>
+    </div>
+    <div>
+      <h2>Slack command</h2>
+      <p class="heading-sub" style="margin:6px 0 18px">Anyone in the workspace can use it. Replies appear where it was typed.</p>
+      <ul class="commands">
+        <li><code>/viper-check status zamels</code><span>Latest full-feed status. Part of the site key is enough.</span></li>
+        <li><code>/viper-check status zamels delta</code><span>Latest delta status.</span></li>
+        <li><code>/viper-check shopify</code><span>Run a check now for Commerce sites. Use <code>enrichment</code> for Enrichment, or nothing for all.</span></li>
+      </ul>
+    </div>
+  </section>
+</main>
+{% endblock %}

@@ -60,7 +60,11 @@ def test_dashboard_renders_mobile_table(monkeypatch):
     response = client.get("/")
     assert response.status_code == 200
     assert b"test-site" in response.data
-    assert b"Version / App" in response.data
+    assert b"Full feed" in response.data and b"Delta feed" in response.data
+    assert b'data-refresh="60"' in response.data and b'http-equiv="refresh"' not in response.data
+    assert b"icons/favicon-32.png" in response.data
+    from checker import __version__
+    assert f"v{__version__}".encode() in response.data
     assert b"Every 3 hours at minute 00 UTC" in response.data
     assert b"viper.css" in response.data
 
@@ -82,9 +86,9 @@ def test_live_status_page_shows_localized_feed_timestamp_and_filter(monkeypatch)
         state["csrf_token"] = "csrf"
     response = client.get("/live-status")
     assert response.status_code == 200
-    assert b"Current feed status" in response.data
+    assert b"No failures reported across 1 site" in response.data
     assert b"INDEXING" in response.data
-    assert b"value=\"rejected\"" in response.data
+    assert b'data-filter="attention"' in response.data
     assert b"https://feed.unbxd.io/api/test-site/catalog/status" in response.data
 
 
@@ -106,7 +110,7 @@ def test_site_history_page_handles_site_before_first_check(monkeypatch):
         state["csrf_token"] = "csrf"
     response = client.get("/site/test-site?region=us")
     assert response.status_code == 200
-    assert b"Not checked yet" in response.data
+    assert b"No check recorded yet" in response.data
     assert b"Every 3 hours at minute 00 UTC" in response.data
     assert b"https://feed.unbxd.io/api/test-site/catalog/status" in response.data
 
@@ -176,6 +180,73 @@ def test_dashboard_shows_delta_status_for_delta_sites(monkeypatch):
     response = client.get("/")
     assert response.status_code == 200
     assert b"/api/delta-site/catalog/delta/status" in response.data
-    assert b"state-failed" in response.data
-    assert b"plus 1 delta" in response.data
+    assert b"status s-bad" in response.data
+    assert b'data-group="attention"' in response.data  # delta failure alone needs attention
     assert b'name="delta"' in response.data
+
+
+def test_settings_page_shows_recipient_groups_and_channels(monkeypatch):
+    from checker import web
+
+    class Store:
+        def notification_groups(self):
+            return [{"group_key": "commerce", "email_recipients": ["ops@example.com"],
+                     "slack_recipients": ["U1"], "slack_channels": ["C0123ABCD"]}]
+
+    monkeypatch.setattr(web, "load_config", lambda: Config(dashboard_user="operator", dashboard_password="secret",
+                                                           flask_secret_key="test-key", alert_channel="slack"))
+    monkeypatch.setattr(web, "_store", Store)
+    web.app.secret_key = "test-key"
+    client = web.app.test_client()
+    with client.session_transaction() as state:
+        state["viper_authenticated"] = True
+        state["csrf_token"] = "csrf"
+    response = client.get("/settings")
+    assert response.status_code == 200
+    assert b'name="commerce_slack_channels"' in response.data and b"C0123ABCD" in response.data
+    assert b'name="enrichment_emails"' in response.data
+
+
+def test_favicon_is_served_publicly(monkeypatch):
+    from checker import web
+    monkeypatch.setattr(web, "load_config", lambda: Config())
+    response = web.app.test_client().get("/favicon.ico")
+    assert response.status_code == 200 and response.mimetype == "image/png"
+    response.close()
+
+
+def test_overview_headline_states_the_finding():
+    from checker import web
+    counts = {"attention": 2, "pending": 1, "ok": 3, "no_data": 0}
+    assert web._overview_headline(counts, 6) == "2 of 6 sites need attention"
+    assert web._overview_headline({**counts, "attention": 1}, 6) == "1 of 6 sites needs attention"
+    assert web._overview_headline({"attention": 0, "pending": 0, "ok": 4, "no_data": 0}, 4) == "All 4 sites are healthy"
+    assert web._overview_headline({"attention": 0, "pending": 0, "ok": 0, "no_data": 0}, 0) == "No sites are being monitored yet"
+
+
+def test_recent_runs_are_oldest_first_and_capped():
+    from checker import web
+    history = [{"region": "us", "site_key": "a", "scheduled_time": f"2026-12-01T{h:02d}:00:00+00:00",
+                "checked_at": f"2026-12-01T{h:02d}:30:00+00:00", "state": "ok" if h % 5 else "failed"}
+               for h in range(20)]
+    runs = web._recent_runs(history)[("us", "a")]
+    assert len(runs) == web.RECENT_RUNS_LENGTH
+    assert runs[0]["scheduled_time"] < runs[-1]["scheduled_time"]
+    assert runs[-1]["scheduled_time"].startswith("2026-12-01T19")
+
+
+def test_docs_page_lists_commands_and_live_config(monkeypatch):
+    from checker import web
+    monkeypatch.setattr(web, "load_config", lambda: Config(dashboard_user="operator", dashboard_password="secret",
+                                                           flask_secret_key="test-key", buffer_minutes=20))
+    web.app.secret_key = "test-key"
+    client = web.app.test_client()
+    with client.session_transaction() as state:
+        state["viper_authenticated"] = True
+        state["csrf_token"] = "csrf"
+    response = client.get("/docs")
+    assert response.status_code == 200
+    assert b"/viper-check status zamels delta" in response.data
+    assert b"feed-g-anz.unbxd.io" in response.data      # region table comes from config
+    assert b"Now 20." in response.data                  # live BUFFER_MINUTES
+    assert b'href="/docs" class="active"' in response.data

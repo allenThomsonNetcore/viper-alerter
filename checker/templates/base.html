@@ -2,45 +2,227 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#ffffff">
-  <title>{% block title %}Viper · Indexing Monitor{% endblock %}</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='viper.css', v='20261123') }}">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f3f6fa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#100221" media="(prefers-color-scheme: dark)">
+  <title>{% block title %}Viper Keeper{% endblock %}</title>
+  <script>
+    // Apply the saved theme before first paint so the page never flashes the other theme.
+    try { const saved = localStorage.getItem('viper-theme'); if (saved === 'light' || saved === 'dark') document.documentElement.dataset.theme = saved; } catch (e) {}
+  </script>
+  <link rel="icon" type="image/png" sizes="32x32" href="{{ url_for('static', filename='icons/favicon-32.png') }}">
+  <link rel="icon" type="image/png" sizes="192x192" href="{{ url_for('static', filename='icons/viper-192.png') }}">
+  <link rel="apple-touch-icon" href="{{ url_for('static', filename='icons/apple-touch-icon.png') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='viper.css', v=app_version) }}">
   {% block head %}{% endblock %}
 </head>
-<body>
+<body{% block body_attrs %}{% endblock %}>
   <header class="topbar">
-    <a class="brand" href="/" aria-label="Viper dashboard home">
-      <span class="brand-mark">V</span><span>Viper<span class="brand-muted"> / Indexing monitor</span></span>
-    </a>
-    {% if session.get('viper_authenticated') %}
-    <nav class="topnav" aria-label="Main navigation">
-      <a href="/" class="{% if request.path == '/' %}active{% endif %}">Alerts</a>
-      <a href="/live-status" class="{% if request.path == '/live-status' %}active{% endif %}">Live feed status</a>
-    </nav>
-    <form action="{{ url_for('logout') }}" method="post" class="logout-form">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button class="button button-quiet" type="submit">Sign out</button>
-    </form>
-    {% endif %}
+    <div class="wrap">
+      <a class="brand" href="/" aria-label="Viper Keeper overview">
+        <img src="{{ url_for('static', filename='icons/viper-192.png') }}" alt="" width="30" height="30">
+        <span>Viper Keeper</span>
+        <span class="version" title="{% if app_commit %}Deployed commit {{ app_commit }}{% else %}Viper Keeper version{% endif %}">v{{ app_version }}</span>
+      </a>
+      <button class="theme-toggle" type="button" id="theme-toggle" aria-label="Switch to dark theme">
+        <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+        <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+      </button>
+      {% if session.get('viper_authenticated') %}
+      <nav class="topnav" aria-label="Main">
+        <a href="/" class="{% if request.path == '/' or request.path.startswith('/site/') %}active{% endif %}">Overview</a>
+        <a href="/live-status" class="{% if request.path == '/live-status' %}active{% endif %}">Live status</a>
+        <a href="/settings" class="{% if request.path == '/settings' %}active{% endif %}">Settings</a>
+        <a href="/docs" class="{% if request.path == '/docs' %}active{% endif %}">Docs</a>
+      </nav>
+      <form class="signout" action="{{ url_for('logout') }}" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="button button-quiet" type="submit">Sign out</button>
+      </form>
+      {% endif %}
+    </div>
   </header>
+
   {% with notices = get_flashed_messages(with_categories=true) %}
-    {% if notices %}<div class="notice-stack" role="status">{% for category, message in notices %}<div class="notice notice-{{ category }}">{{ message }}</div>{% endfor %}</div>{% endif %}
+    {% if notices %}<div class="wrap"><div class="notices" role="status">{% for category, message in notices %}<div class="notice notice-{{ category }}">{{ message }}</div>{% endfor %}</div></div>{% endif %}
   {% endwith %}
+
   {% block content %}{% endblock %}
+
+  <footer class="site-footer">
+    <div class="wrap"><span>Viper Keeper, catalog indexing monitor</span><span>Version {{ app_version }}{% if app_commit %}, commit {{ app_commit }}{% endif %}</span></div>
+  </footer>
+
   <script>
-    (() => {
-      const formatter = new Intl.DateTimeFormat('en-IN', {
-        timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'medium'
-      });
-      document.querySelectorAll('.ist-time').forEach(el => {
-        const date = new Date(el.dataset.utc);
-        if (!Number.isNaN(date.getTime())) {
-          el.textContent = formatter.format(date) + ' IST';
+    window.Viper = (() => {
+      const ist = new Intl.DateTimeFormat('en-IN', {timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short'});
+      const istTime = new Intl.DateTimeFormat('en-IN', {timeZone: 'Asia/Kolkata', timeStyle: 'short'});
+      const handlers = [];
+      const get = (key, fallback) => { try { return localStorage.getItem(key) ?? fallback; } catch (e) { return fallback; } };
+      const set = (key, value) => { try { localStorage.setItem(key, value); } catch (e) {} };
+
+      // Timestamps: .ist-time holds a UTC ISO string, .ist-api-time an epoch in ms,
+      // [data-utc-title] puts the IST time in a tooltip.
+      function enhance(root) {
+        root.querySelectorAll('.ist-time').forEach(el => {
+          const date = new Date(el.dataset.utc);
+          if (Number.isNaN(date.getTime())) return;
+          el.textContent = (el.dataset.format === 'time' ? istTime : ist).format(date) + ' IST';
           el.title = date.toISOString() + ' UTC';
-        }
+        });
+        root.querySelectorAll('.ist-api-time').forEach(el => {
+          const date = new Date(Number(el.dataset.ms));
+          el.textContent = Number.isNaN(date.getTime()) ? '—' : ist.format(date) + ' IST';
+        });
+        root.querySelectorAll('[data-utc-title]').forEach(el => {
+          const date = new Date(el.dataset.utcTitle);
+          if (!Number.isNaN(date.getTime())) el.title = `${el.dataset.state} · ${ist.format(date)} IST`;
+        });
+      }
+
+      // Theme switch: flips between light and dark, starting from the system setting.
+      {
+        const root = document.documentElement;
+        const button = document.getElementById('theme-toggle');
+        const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
+        const current = () => root.dataset.theme || (systemDark.matches ? 'dark' : 'light');
+        const label = () => {
+          const next = current() === 'dark' ? 'light' : 'dark';
+          button.setAttribute('aria-label', `Switch to ${next} theme`);
+          button.title = `Switch to ${next} theme`;
+        };
+        button.addEventListener('click', () => {
+          const next = current() === 'dark' ? 'light' : 'dark';
+          root.dataset.theme = next;
+          set('viper-theme', next);
+          label();
+        });
+        systemDark.addEventListener('change', label);
+        label();
+      }
+
+      document.addEventListener('click', event => {
+        const opener = event.target.closest('[data-open-dialog]');
+        if (opener) document.getElementById(opener.dataset.openDialog)?.showModal();
       });
+
+      // Partial auto-refresh: fetch this page in the background and swap only the
+      // [data-refresh-region] blocks, so scroll position, search and filters stay put.
+      function autoRefresh(seconds) {
+        const dot = document.querySelector('[data-refresh-dot]');
+        const label = document.querySelector('[data-refresh-status]');
+        const toggle = document.querySelector('[data-refresh-toggle]');
+        let paused = get('viper-refresh-paused', '0') === '1';
+        let stopped = false;
+        let last = Date.now();
+        let timer = null;
+        const say = text => { if (label) label.textContent = text; };
+        const render = () => {
+          dot?.classList.toggle('is-paused', paused || stopped);
+          if (toggle) toggle.textContent = paused ? 'Resume' : 'Pause';
+          if (!stopped) say(paused ? 'Auto-refresh paused' : `Updated ${istTime.format(new Date(last))} IST, refreshes every ${seconds}s`);
+        };
+        const schedule = () => { clearTimeout(timer); if (!paused && !stopped) timer = setTimeout(refresh, seconds * 1000); };
+        const busy = () => document.querySelector('dialog[open]');
+
+        async function refresh() {
+          if (paused || stopped) return;
+          if (document.hidden || busy()) { schedule(); return; }
+          dot?.classList.add('is-loading');
+          try {
+            const response = await fetch(location.href, {credentials: 'same-origin', headers: {'X-Viper-Refresh': '1'}});
+            if (response.redirected && new URL(response.url).pathname === '/login') {
+              stopped = true;
+              say('Signed out. Reload the page to sign in again.');
+              return;
+            }
+            if (!response.ok) throw new Error(String(response.status));
+            const fresh = new DOMParser().parseFromString(await response.text(), 'text/html');
+            document.querySelectorAll('[data-refresh-region]').forEach(region => {
+              const next = fresh.querySelector(`[data-refresh-region="${region.dataset.refreshRegion}"]`);
+              if (next) region.innerHTML = next.innerHTML;
+            });
+            enhance(document);
+            handlers.forEach(handler => handler());
+            last = Date.now();
+            render();
+          } catch (error) {
+            say(`Refresh failed, trying again in ${seconds}s`);
+          } finally {
+            dot?.classList.remove('is-loading');
+            schedule();
+          }
+        }
+
+        toggle?.addEventListener('click', () => {
+          paused = !paused;
+          set('viper-refresh-paused', paused ? '1' : '0');
+          render();
+          if (!paused && Date.now() - last >= seconds * 1000) refresh(); else schedule();
+        });
+        document.addEventListener('visibilitychange', () => {
+          if (!document.hidden && !paused && Date.now() - last >= seconds * 1000) refresh();
+        });
+        render();
+        schedule();
+      }
+
+      // Row filters: search box, status group (board buttons or any [data-filter]),
+      // and app select. Remembered per browser; re-applied after each refresh.
+      function setupFilters({key, rows}) {
+        const search = document.querySelector('[data-filter-search]');
+        const app = document.querySelector('[data-filter-app]');
+        const note = document.querySelector('[data-filter-note]');
+        const empty = document.querySelector('[data-filter-empty]');
+        let group = get(key + '-group', 'all');
+        if (app) app.value = get(key + '-app', 'all');
+
+        function apply() {
+          const query = (search?.value || '').trim().toLowerCase();
+          const appValue = app ? app.value : 'all';
+          const all = [...document.querySelectorAll(rows)];
+          let visible = 0;
+          all.forEach(row => {
+            const show = (!query || row.dataset.search.includes(query))
+              && (group === 'all' || row.dataset.group === group)
+              && (appValue === 'all' || row.dataset.appGroup === appValue);
+            row.hidden = !show;
+            if (show) visible += 1;
+          });
+          document.querySelectorAll('[data-filter]').forEach(button =>
+            button.setAttribute('aria-pressed', String(button.dataset.filter === group)));
+          if (note) note.textContent = visible === all.length ? `${all.length} sites` : `${visible} of ${all.length} sites`;
+          if (empty) empty.hidden = visible !== 0 || all.length === 0;
+          const reset = document.querySelector('[data-filter-reset]');
+          if (reset) reset.hidden = group === 'all' && !query && appValue === 'all';
+        }
+
+        document.addEventListener('click', event => {
+          const button = event.target.closest('[data-filter]');
+          if (!button) return;
+          group = button.dataset.filter === group ? 'all' : button.dataset.filter;
+          set(key + '-group', group);
+          apply();
+        });
+        document.querySelector('[data-filter-reset]')?.addEventListener('click', () => {
+          group = 'all';
+          set(key + '-group', group);
+          if (search) search.value = '';
+          if (app) { app.value = 'all'; set(key + '-app', 'all'); }
+          apply();
+        });
+        search?.addEventListener('input', apply);
+        app?.addEventListener('change', () => { set(key + '-app', app.value); apply(); });
+        handlers.push(apply);
+        apply();
+      }
+
+      enhance(document);
+      const seconds = Number(document.body.dataset.refresh || 0);
+      if (seconds > 0) autoRefresh(seconds);
+      return {enhance, setupFilters};
     })();
   </script>
+  {% block scripts %}{% endblock %}
 </body>
 </html>

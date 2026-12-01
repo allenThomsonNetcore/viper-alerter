@@ -23,3 +23,4 @@ def test_cron_descriptions_are_readable_and_keep_nonuniform_minute_intervals_acc
     assert describe_cron("0 */3 * * *") == "Every 3 hours at minute 00 UTC"
     assert describe_cron("*/40 * * * *") == "At :00 and :40 every hour (the gaps alternate 40 and 20 minutes)"
     assert describe_cron("15 8 * * *") == "Daily at 08:15 UTC"
+    assert describe_cron("0 * * * *") == "Every hour at minute 00 UTC"

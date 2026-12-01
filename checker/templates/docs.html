@@ -1,0 +1,180 @@
+{% extends "base.html" %}
+{% from "_macros.html" import status %}
+{% block title %}Docs · Viper Keeper{% endblock %}
+{% block content %}
+<main class="wrap">
+  <section class="heading">
+    <div class="heading-text">
+      <h1>How Viper Keeper works</h1>
+      <p class="heading-sub">Viper Keeper checks every site's catalog indexing runs on schedule, alerts the right team when a run fails, goes missing or gets stuck, and tells them when it recovers.</p>
+    </div>
+  </section>
+
+  <div class="docs">
+    <nav class="docs-toc" aria-label="On this page">
+      <a href="#pages">Dashboard pages</a>
+      <a href="#checks">Checks and states</a>
+      <a href="#delta">Delta indexing</a>
+      <a href="#alerts">Alerts</a>
+      <a href="#slack">Slack commands</a>
+      <a href="#sites">Adding sites</a>
+      <a href="#scheduler">Scheduler and API</a>
+      <a href="#config">Configuration</a>
+      <a href="#regions">Regions</a>
+    </nav>
+
+    <div class="docs-body">
+      <section id="pages" class="docs-section">
+        <h2>Dashboard pages</h2>
+        <dl class="docs-list">
+          <dt><a href="/">Overview</a></dt>
+          <dd>The title says how many sites need attention. The board below draws every site as a cell, grouped by status; select a group to filter the table. Each row shows the site's schedule, its latest full-feed result, its last {{ recent_runs_length }} scheduled runs as a ribbon (oldest on the left), its delta state and whether an alert went out. <strong>Check now</strong> runs a check for every site immediately. <strong>Add site</strong> adds a site without editing the CSV; <strong>Delete</strong> stops monitoring it but keeps its history.</dd>
+          <dt><a href="/live-status">Live status</a></dt>
+          <dd>The newest entry from each site's full and delta status APIs, fetched straight from the platform when the page loads. Use it to see what the platform reports right now, independent of Viper Keeper's checks.</dd>
+          <dt>Site page</dt>
+          <dd>Select any site key. Shows the large run ribbon, the delta state and every recorded full-feed run with its API entry, alert and message.</dd>
+          <dt><a href="/settings">Settings</a></dt>
+          <dd>Email addresses, Slack users and Slack channels that receive alerts, per group.</dd>
+        </dl>
+        <p>Overview and Live status refresh their data every 60 seconds without reloading the page, so your scroll position, search and filters stay. Pause stops it. Times are shown in IST; cron schedules run in UTC. The sun/moon button switches between light and dark.</p>
+      </section>
+
+      <section id="checks" class="docs-section">
+        <h2>Checks and states</h2>
+        <p>On every check, Viper Keeper reads each site's status API (<code>/api/&lt;site_key&gt;/catalog/status</code> on the site's region host) and evaluates the two most recent scheduled runs from the site's cron. A run belongs to a schedule slot when its API timestamp falls between that slot and the next one. A run is allowed <em>max duration + {{ buffer_minutes }} minutes buffer</em> before it counts as late.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>State</th><th>Meaning</th><th>Alert</th></tr></thead>
+            <tbody>
+              <tr><td class="primary" data-l="State">{{ status('ok') }}</td><td data-l="Meaning">The newest entry for the run is <code>INDEXED</code> with code 200.</td><td data-l="Alert">Recovery message if it was failing</td></tr>
+              <tr><td class="primary" data-l="State">{{ status('pending') }}</td><td data-l="Meaning">No result yet, or still indexing, and the allowed time has not run out.</td><td data-l="Alert">No</td></tr>
+              <tr><td class="primary" data-l="State">{{ status('failed') }}</td><td data-l="Meaning"><code>FAILED</code>, <code>ERROR</code> or <code>ABORTED</code>, or any non-200 code.</td><td data-l="Alert">Yes</td></tr>
+              <tr><td class="primary" data-l="State">{{ status('rejected') }}</td><td data-l="Meaning"><code>REJECTED</code> by feed validation.</td><td data-l="Alert">Yes</td></tr>
+              <tr><td class="primary" data-l="State">{{ status('stuck') }}</td><td data-l="Meaning"><code>INDEXING</code>, <code>QUEUED</code> or <code>ACCEPTED</code> past the allowed time.</td><td data-l="Alert">Yes</td></tr>
+              <tr><td class="primary" data-l="State">{{ status('missing') }}</td><td data-l="Meaning">No API entry for the run by the end of its allowed time. Usually the feed pull pipeline did not run.</td><td data-l="Alert">Yes</td></tr>
+              <tr><td class="primary" data-l="State">{{ status('unknown') }}</td><td data-l="Meaning">A status Viper Keeper does not recognise.</td><td data-l="Alert">Yes</td></tr>
+              <tr><td class="primary" data-l="State">{{ status('checker_error') }}</td><td data-l="Meaning">The status API could not be reached after 3 attempts. This is not an indexing failure.</td><td data-l="Alert">One summary per region and group, every half hour</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="delta" class="docs-section">
+        <h2>Delta indexing</h2>
+        <p>For sites with delta turned on, every check also reads <code>/api/&lt;site_key&gt;/catalog/delta/status</code> and looks at the newest delta upload against the site's delta cron and delta max duration.</p>
+        <ul class="docs-points">
+          <li><strong>Failed, rejected or stuck</strong> work as for the full feed, using the newest delta entry.</li>
+          <li><strong>Missing</strong> means no delta upload finished after the last delta run whose allowed time has passed. This also catches a delta feed that has stopped uploading.</li>
+          <li>Repeated failures of the same kind are one alert, not one per upload. A later successful delta sends one recovery message.</li>
+        </ul>
+      </section>
+
+      <section id="alerts" class="docs-section">
+        <h2>Alerts</h2>
+        <p>Delivery channel is currently <strong>{{ alert_channel }}</strong> (<code>ALERT_CHANNEL</code>: email, slack or both).</p>
+        <ul class="docs-points">
+          <li><strong>Who gets them.</strong> Shopify and BigCommerce sites alert the Commerce group; Enrichment sites alert the Enrichment group. Each alert goes to every email address, Slack user (as a direct message) and Slack channel saved for that group in <a href="/settings">Settings</a>. If a group has no channels, <code>SLACK_CHANNEL_IDS</code> is used.</li>
+          <li><strong>One alert per problem.</strong> A failure is alerted once and repeated checks of the same failure stay quiet. When the run succeeds, one recovery message is sent. A new failure after recovery alerts again.</li>
+          <li><strong>Older failure, newer success.</strong> If a check finds a failed run followed by a successful one, it sends a single recovery notice describing both instead of a stale failure alert.</li>
+          <li><strong>Bad CSV rows</strong> send one config error alert to <code>SLACK_RECIPIENT_IDS</code>, <code>SLACK_CHANNEL_IDS</code> and the EmailJS address.</li>
+          <li><strong>Each channel is tracked separately,</strong> so if Slack fails but email succeeds, the next check retries Slack only.</li>
+        </ul>
+      </section>
+
+      <section id="slack" class="docs-section">
+        <h2>Slack commands</h2>
+        <p>Anyone in the workspace can use <code>/viper-check</code>. Replies appear where the command was typed: in a channel everyone there sees them, in a DM they stay in that DM. Mistyped commands get a usage hint only you can see.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+            <tbody>
+              <tr><td class="primary" data-l="Command"><code>/viper-check status zamels</code></td><td data-l="Does">Latest full-feed entry for the site: status, code, time in IST, product count, message and API link. Part of the site key is enough and case does not matter.</td></tr>
+              <tr><td class="primary" data-l="Command"><code>/viper-check status zamels delta</code></td><td data-l="Does">The same for the delta feed. <code>full</code> is the default when you leave it out.</td></tr>
+              <tr><td class="primary" data-l="Command"><code>/viper-check status prod</code></td><td data-l="Does">When several sites match, up to {{ status_match_limit }} are shown together; with more, Viper Keeper lists them and asks for a longer key.</td></tr>
+              <tr><td class="primary" data-l="Command"><code>/viper-check</code></td><td data-l="Does">Runs a check for all sites now and posts a summary when it finishes.</td></tr>
+              <tr><td class="primary" data-l="Command"><code>/viper-check shopify</code></td><td data-l="Does">Runs a check for Commerce sites only (<code>bigcommerce</code> and <code>commerce</code> also work).</td></tr>
+              <tr><td class="primary" data-l="Command"><code>/viper-check enrichment</code></td><td data-l="Does">Runs a check for Enrichment sites only.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="sites" class="docs-section">
+        <h2>Adding sites</h2>
+        <p>Sites come from the site CSV and from <strong>Add site</strong> on the Overview; both are checked together. A site deleted on the dashboard stays excluded even if it is still in the CSV.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>CSV column</th><th>Required</th><th>Meaning</th></tr></thead>
+            <tbody>
+              <tr><td class="primary" data-l="Column"><code>site_key</code></td><td data-l="Required">Yes</td><td data-l="Meaning">The site key, e.g. <code>ss-unbxd-ganz-Zamelsprod18071751637447</code>.</td></tr>
+              <tr><td class="primary" data-l="Column"><code>region</code></td><td data-l="Required">Yes</td><td data-l="Meaning">One of the <a href="#regions">regions</a> below.</td></tr>
+              <tr><td class="primary" data-l="Column"><code>cron</code></td><td data-l="Required">Yes</td><td data-l="Meaning">Full-feed schedule, five fields, UTC. <code>0 */3 * * *</code> is every 3 hours.</td></tr>
+              <tr><td class="primary" data-l="Column"><code>max_duration_minutes</code></td><td data-l="Required">No, 120</td><td data-l="Meaning">How long one full-feed run may take.</td></tr>
+              <tr><td class="primary" data-l="Column"><code>version</code></td><td data-l="Required">Yes</td><td data-l="Meaning"><code>v1</code> or <code>v2</code>.</td></tr>
+              <tr><td class="primary" data-l="Column"><code>app</code></td><td data-l="Required">Yes</td><td data-l="Meaning"><code>shopify</code>, <code>bigcommerce</code> or <code>enrichment</code>. Decides which group is alerted.</td></tr>
+              <tr><td class="primary" data-l="Column"><code>delta</code></td><td data-l="Required">No</td><td data-l="Meaning"><code>yes</code> to check delta indexing; blank or <code>no</code> means off.</td></tr>
+              <tr><td class="primary" data-l="Column"><code>delta_cron</code></td><td data-l="Required">If delta is yes</td><td data-l="Meaning">Delta schedule, five fields, UTC.</td></tr>
+              <tr><td class="primary" data-l="Column"><code>delta_max_duration_minutes</code></td><td data-l="Required">No, 120</td><td data-l="Meaning">How long one delta run may take.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="scheduler" class="docs-section">
+        <h2>Scheduler and API</h2>
+        <p>Checks run when an external scheduler (cron-job.org) calls these endpoints with a bearer token. Each returns 202 when a check starts and 409 if one is already running.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Endpoint</th><th>Token</th><th>Use</th></tr></thead>
+            <tbody>
+              <tr><td class="primary" data-l="Endpoint"><code>POST /internal/run-checks/commerce</code></td><td data-l="Token"><code>COMMERCE_TRIGGER_TOKEN</code></td><td data-l="Use">Commerce sites, every 30 minutes</td></tr>
+              <tr><td class="primary" data-l="Endpoint"><code>POST /internal/run-checks/enrichment</code></td><td data-l="Token"><code>ENRICHMENT_TRIGGER_TOKEN</code></td><td data-l="Use">Enrichment sites, every 40 minutes</td></tr>
+              <tr><td class="primary" data-l="Endpoint"><code>POST /internal/run-checks</code></td><td data-l="Token"><code>RUN_TRIGGER_TOKEN</code></td><td data-l="Use">All sites, for a manual run</td></tr>
+              <tr><td class="primary" data-l="Endpoint"><code>GET /healthz</code></td><td data-l="Token">None</td><td data-l="Use">Uptime ping; runs no checks</td></tr>
+              <tr><td class="primary" data-l="Endpoint"><code>GET /api/sites</code></td><td data-l="Token">Signed-in session</td><td data-l="Use">Latest result per site as JSON</td></tr>
+              <tr><td class="primary" data-l="Endpoint"><code>GET /api/sites/&lt;site_key&gt;</code></td><td data-l="Token">Signed-in session</td><td data-l="Use">One site's run history as JSON</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Run and alert history older than 7 days is removed on each check.</p>
+      </section>
+
+      <section id="config" class="docs-section">
+        <h2>Configuration</h2>
+        <p>Set in Render's environment settings. Secrets are never shown in the dashboard.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Variable</th><th>Purpose</th></tr></thead>
+            <tbody>
+              <tr><td class="primary" data-l="Variable"><code>SITE_CSV_PATH</code></td><td data-l="Purpose">The site CSV to read.</td></tr>
+              <tr><td class="primary" data-l="Variable"><code>ALERT_CHANNEL</code></td><td data-l="Purpose"><code>email</code>, <code>slack</code> or <code>both</code>.</td></tr>
+              <tr><td class="primary" data-l="Variable"><code>BUFFER_MINUTES</code></td><td data-l="Purpose">Extra time after max duration before a run is late. Now {{ buffer_minutes }}.</td></tr>
+              <tr><td class="primary" data-l="Variable"><code>SLACK_BOT_TOKEN</code></td><td data-l="Purpose">The Slack bot that sends DMs and channel posts.</td></tr>
+              <tr><td class="primary" data-l="Variable"><code>SLACK_CHANNEL_IDS</code></td><td data-l="Purpose">Fallback channels for groups with none, and config error alerts.</td></tr>
+              <tr><td class="primary" data-l="Variable"><code>SLACK_RECIPIENT_IDS</code></td><td data-l="Purpose">Users who receive config error alerts.</td></tr>
+              <tr><td class="primary" data-l="Variable"><code>SLACK_SIGNING_SECRET</code></td><td data-l="Purpose">Verifies that <code>/viper-check</code> requests come from Slack.</td></tr>
+              <tr><td class="primary" data-l="Variable"><code>EMAILJS_*</code></td><td data-l="Purpose">EmailJS service, template and keys for email alerts.</td></tr>
+              <tr><td class="primary" data-l="Variable"><code>SUPABASE_URL</code>, <code>SUPABASE_SERVICE_ROLE_KEY</code></td><td data-l="Purpose">Where runs, alerts, sites and recipients are stored.</td></tr>
+              <tr><td class="primary" data-l="Variable"><code>DASHBOARD_USER</code>, <code>DASHBOARD_PASSWORD</code></td><td data-l="Purpose">Dashboard sign-in.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>The version in the header is set in <code>checker/__init__.py</code>. This is version {{ app_version }}{% if app_commit %}, deployed from commit <code>{{ app_commit }}</code>{% endif %}.</p>
+      </section>
+
+      <section id="regions" class="docs-section">
+        <h2>Regions</h2>
+        <p>The <code>region</code> value decides which status host is called.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Region</th><th>Status host</th></tr></thead>
+            <tbody>
+              {% for region_id, host in region_hosts %}<tr><td class="primary" data-l="Region"><code>{{ region_id }}</code></td><td data-l="Host">{{ host }}</td></tr>{% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+</main>
+{% endblock %}

@@ -1,24 +1,19 @@
 {% extends "base.html" %}
-{% block title %}Sign in · Viper{% endblock %}
+{% block title %}Sign in · Viper Keeper{% endblock %}
 {% block content %}
-<main class="login-page">
-  <section class="login-card">
-    <div class="login-mark">V</div>
-    <p class="eyebrow">VIPER OPERATIONS</p>
-    <h1>Sign in to your dashboard</h1>
-    <p class="login-copy">View catalog indexing health and recent alert activity.</p>
+<main class="wrap center-page">
+  <section class="card">
+    <img src="{{ url_for('static', filename='icons/viper-192.png') }}" alt="" width="52" height="52">
+    <h1>Sign in to Viper Keeper</h1>
+    <p class="lead">Catalog indexing health and alerts.</p>
     {% if error %}<div class="form-error" role="alert">{{ error }}</div>{% endif %}
-    <form method="post" action="{{ url_for('login', next=next_path) }}" class="login-form">
+    <form method="post" action="{{ url_for('login', next=next_path) }}" class="stack-form">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input type="hidden" name="next" value="{{ next_path }}">
-      <label for="username">Username</label>
-      <input id="username" name="username" type="text" autocomplete="username" required autofocus>
-      <label for="password">Password</label>
-      <input id="password" name="password" type="password" autocomplete="current-password" required>
-      <button class="button button-primary login-submit" type="submit">Sign in <span aria-hidden="true">→</span></button>
+      <label class="field" for="username">Username<input id="username" name="username" type="text" autocomplete="username" required autofocus></label>
+      <label class="field" for="password">Password<input id="password" name="password" type="password" autocomplete="current-password" required></label>
+      <button class="button button-primary" type="submit">Sign in</button>
     </form>
-    <p class="login-secure"><span aria-hidden="true">▣</span> Your session is private to this browser.</p>
   </section>
-  <p class="login-footer">Catalog indexing monitor · Viper</p>
 </main>
 {% endblock %}

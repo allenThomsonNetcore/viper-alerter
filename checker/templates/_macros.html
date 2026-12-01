@@ -1,0 +1,33 @@
+{# Shared drawing helpers: status colour classes, the site board and run ribbons. #}
+
+{% macro tone(state) -%}
+{%- if state in ['ok', 'success'] -%}ok
+{%- elif state in ['pending', 'indexing', 'in_progress'] -%}warn
+{%- elif state in ['no_data', 'no_status', 'off'] -%}idle
+{%- else -%}bad{%- endif -%}
+{%- endmacro %}
+
+{% macro status(state, label=None) -%}
+<span class="status s-{{ tone(state) }}">{{ label or ("Not checked" if state == "no_data" else state|replace('_', ' ')|capitalize) }}</span>
+{%- endmacro %}
+
+{% macro site_board(groups, tones) -%}
+<div class="board" data-refresh-region="board" role="group" aria-label="Sites by status. Select a group to filter the table.">
+  {% for key, label, members in groups %}
+  <button type="button" class="board-group g-{{ key }}" data-filter="{{ key }}" aria-pressed="false" style="--n: {{ [members|length, 1]|max }}">
+    <span class="board-count">{{ members|length }}</span>
+    <span class="board-label">{{ label }}</span>
+    <span class="board-cells">{% for row in members %}<span class="cell c-{{ tones[key] }}" title="{{ row.site_key }} ({{ row.region }})"></span>{% endfor %}</span>
+  </button>
+  {% endfor %}
+</div>
+{%- endmacro %}
+
+{% macro ribbon(runs) -%}
+{% if runs %}<span class="ribbon" role="img" aria-label="Last {{ runs|length }} scheduled runs, oldest first">{% for run in runs %}<span class="tick c-{{ tone(run.state) }}" data-state="{{ run.state|replace('_', ' ')|capitalize }}" data-utc-title="{{ run.scheduled_time }}"></span>{% endfor %}</span>
+{% else %}<span class="ribbon-empty">No runs yet</span>{% endif %}
+{%- endmacro %}
+
+{% macro legend() -%}
+<div class="legend" aria-hidden="true"><span><i class="cell c-ok"></i>Healthy</span><span><i class="cell c-bad"></i>Failed, missing or stuck</span><span><i class="cell c-warn"></i>Running</span><span><i class="cell c-idle"></i>Not checked</span></div>
+{%- endmacro %}

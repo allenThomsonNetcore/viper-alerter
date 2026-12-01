@@ -1,6 +1,6 @@
-# Viper catalog indexing alert service
+# Viper Keeper
 
-Viper checks scheduled catalog-indexing runs, sends state-change and recovery alerts through EmailJS, and stores run/alert history in Supabase. A small Flask dashboard shows the newest recorded status for each site and links to the platform's actual status API.
+Viper Keeper is a catalog indexing alert service. It checks scheduled catalog-indexing runs, sends state-change and recovery alerts through EmailJS, and stores run/alert history in Supabase. A small Flask dashboard shows the newest recorded status for each site and links to the platform's actual status API.
 
 The CSV header is `site_key,region,cron,max_duration_minutes,version,app`, plus optional `delta,delta_cron,delta_max_duration_minutes` columns. `version` must be `v1` or `v2`; `app` must be `shopify`, `bigcommerce`, or `enrichment`. Shopify and BigCommerce share Commerce notification recipients; Enrichment has its own recipients.
 
@@ -24,6 +24,16 @@ The dashboard's **Add site** form has the same fields (they appear when Delta in
 - Repeated results of the same kind are one alert episode; a later successful delta sends one recovery message.
 
 The latest delta result per site is stored in `delta_runs` and shown in the dashboard's **Delta** column, on the live status page, and on the site page.
+
+## Dashboard
+
+- **Overview** opens with the current finding (for example "2 of 6 sites need attention") and a board with one cell per site, grouped by status. Select a group to filter the table. Each site row shows its cron as plain language, its last 12 scheduled runs as a coloured ribbon, and its delta state. Cron schedules are evaluated in UTC; times are shown in IST.
+- **Live status** shows the newest entry from each site's full and delta status APIs, fetched when the page loads.
+- **Settings** holds the Commerce and Enrichment alert recipients (emails, Slack users, Slack channels) and a Slack reference.
+
+Overview and Live status refresh their data every 60 seconds in place, without reloading the page, so scroll position, search and filters are kept. Use Pause to stop it. The light theme keeps the original Viper Keeper styling; the dark theme follows the Viper icon. The page starts in the viewer's system theme, and the sun/moon button in the header switches between them (remembered per browser).
+
+The version shown in the header and footer is `__version__` in [`checker/__init__.py`](checker/__init__.py); update it by hand for each release. On Render, the deployed commit is shown next to it automatically.
 
 ## How the service runs
 
@@ -101,7 +111,7 @@ Use `/viper-check status <site key> [full|delta]` to get the latest entry from a
    - Each endpoint returns `202` when started and `409` if another checker run is active.
    - Do not include the response body in third-party execution history if it contains any operational details.
 5. Optionally configure a separate five-minute `GET https://<render-service>.onrender.com/healthz` monitor to wake a sleeping free web service.
-6. Open the Render URL and sign in using the configured dashboard username and password. The home page refreshes every 60 seconds. Select a site key for its recent run history, or use “Open API” to open its real platform status endpoint.
+6. Open the Render URL and sign in using the configured dashboard username and password. Overview refreshes its data every 60 seconds. Select a site key for its run history, or use Full API / Delta API to open the platform's status endpoints.
 
 Render Free web services spin down after 15 minutes without inbound traffic, can restart at any time, and share 750 free instance hours per workspace per month. A five-minute ping will keep the service active for most of the month. The external 30-minute POST is the important schedule trigger; the ping is optional. cron-job.org supports custom HTTP methods and headers but does not guarantee exact invocation times. For dependable production alerts, use paid always-on compute and a scheduler with an operational guarantee. See [Render Free limits](https://render.com/docs/free) and [cron-job.org FAQ](https://cron-job.org/en/faq/).
 

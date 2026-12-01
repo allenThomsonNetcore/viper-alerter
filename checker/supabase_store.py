@@ -20,7 +20,7 @@ class SupabaseAPIError(RuntimeError):
                 "and that the service_role has table grants."
             )
         elif status_code == 404:
-            self.user_message = "The Viper tables were not found. Run supabase/schema.sql in this Supabase project."
+            self.user_message = "The Viper Keeper tables were not found. Run supabase/schema.sql in this Supabase project."
         else:
             self.user_message = f"Supabase returned HTTP {status_code}. Check the service logs and Supabase API status."
         super().__init__(self.user_message)

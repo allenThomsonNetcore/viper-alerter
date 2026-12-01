@@ -197,6 +197,9 @@ def describe_cron(expression: str) -> str:
         if interval > 0:
             return f"Every {interval} minutes"
 
+    if (hour, day, month, weekday) == ("*", "*", "*", "*") and minute.isdigit() and 0 <= int(minute) <= 59:
+        return f"Every hour at minute {int(minute):02d} UTC"
+
     if (day, month, weekday) == ("*", "*", "*") and hour.startswith("*/") and minute.isdigit():
         try:
             interval = int(hour[2:])

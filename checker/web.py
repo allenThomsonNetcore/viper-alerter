@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hmac
+import os
 import io
 import logging
 import secrets
@@ -18,6 +19,7 @@ from urllib.parse import urlsplit
 
 from flask import Flask, abort, flash, jsonify, redirect, render_template, request, session, url_for
 
+from checker import __version__
 from checker.config import load_config
 from checker.csv_loader import (SITE_FIELDS, GoogleSheetLoader, LocalLoader, ObjectStorageLoader, Site,
                                 describe_cron, merge_site_configs, parse_sites, site_config_record)
@@ -37,6 +39,13 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
 )
 _run_lock = Lock()
+
+
+@app.context_processor
+def inject_app_version() -> dict[str, str]:
+    """Expose the release version (and Render's deployed commit, if any) to every template."""
+    commit = os.getenv("RENDER_GIT_COMMIT", "")[:7]
+    return {"app_version": __version__, "app_commit": commit}
 
 
 def _store() -> SupabaseStore:
@@ -173,7 +182,19 @@ def _live_sites(cfg, store: SupabaseStore | None = None) -> list[dict[str, Any]]
     return sorted(rows, key=lambda row: (row["region"], row["site_key"]))
 
 
-DELTA_ATTENTION_STATES = {"failed", "rejected", "stuck", "unknown", "checker_error"}
+FULL_ATTENTION_STATES = {"failed", "rejected", "stuck", "missing", "unknown", "checker_error"}
+DELTA_ATTENTION_STATES = {"failed", "rejected", "stuck", "missing", "unknown", "checker_error"}
+
+
+def _row_group(full_state: str, delta_state: str | None) -> str:
+    """Bucket a site for the overview filters: attention > pending > ok > no_data."""
+    if full_state in FULL_ATTENTION_STATES or (delta_state in DELTA_ATTENTION_STATES):
+        return "attention"
+    if full_state == "pending" or delta_state == "pending":
+        return "pending"
+    if full_state == "ok":
+        return "ok"
+    return "no_data"
 
 
 def _delta_row(cfg, site: Site, recorded: dict[str, Any] | None) -> dict[str, Any]:
@@ -186,6 +207,59 @@ def _delta_row(cfg, site: Site, recorded: dict[str, Any] | None) -> dict[str, An
     row.setdefault("error_message", None)
     row.setdefault("status_url", status_url(cfg.region_hosts[site.region], site.site_key, "delta"))
     return row
+
+
+OVERVIEW_GROUPS = ["attention", "pending", "ok", "no_data"]
+OVERVIEW_LABELS = {"attention": "Needs attention", "pending": "Running", "ok": "Healthy", "no_data": "Not checked yet"}
+LIVE_GROUPS = ["attention", "indexing", "success", "no_status"]
+LIVE_LABELS = {"attention": "Failing", "indexing": "Indexing", "success": "Succeeded", "no_status": "No status"}
+RECENT_RUNS_LENGTH = 12
+SITE_RIBBON_LENGTH = 36
+
+
+def _recent_runs(history: list[dict[str, Any]]) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    """Last few scheduled runs per site, oldest first, for the overview ribbon."""
+    by_site: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+    for row in history:
+        runs = by_site.setdefault((row.get("region", ""), row.get("site_key", "")), {})
+        scheduled = row.get("scheduled_time", "")
+        if scheduled not in runs or row.get("checked_at", "") > runs[scheduled].get("checked_at", ""):
+            runs[scheduled] = row
+    return {key: [{"state": run.get("state", "unknown"), "scheduled_time": scheduled}
+                  for scheduled, run in sorted(runs.items())][-RECENT_RUNS_LENGTH:]
+            for key, runs in by_site.items()}
+
+
+def _board(rows: list[dict[str, Any]], groups: list[str], labels: dict[str, str]) -> list[tuple[str, str, list]]:
+    """Group rows for the site board: (group key, label, member rows)."""
+    return [(group, labels[group], [row for row in rows if row["group"] == group]) for group in groups]
+
+
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def _overview_headline(counts: dict[str, int], total: int) -> str:
+    """The overview title states the current finding."""
+    if total == 0:
+        return "No sites are being monitored yet"
+    if counts["attention"]:
+        verb = "needs" if counts["attention"] == 1 else "need"
+        return f"{counts['attention']} of {_plural(total, 'site')} {verb} attention"
+    if counts["no_data"] == total:
+        return f"{_plural(total, 'site')} waiting for their first check"
+    return f"All {_plural(total, 'site')} are healthy" if counts["ok"] == total else \
+        f"No failures across {_plural(total, 'site')}"
+
+
+def _live_headline(counts: dict[str, int], total: int) -> str:
+    """The live page title states what the status APIs report right now."""
+    if total == 0:
+        return "No sites are configured"
+    if counts["attention"]:
+        verb = "is" if counts["attention"] == 1 else "are"
+        return f"{_plural(counts['attention'], 'site')} {verb} failing right now"
+    return f"No failures reported across {_plural(total, 'site')}"
 
 
 def _timestamp_value(value: Any) -> float:
@@ -243,8 +317,8 @@ def logout():
 
 @app.get("/favicon.ico")
 def favicon():
-    """Avoid logging a missing optional browser favicon as an error."""
-    return "", 204
+    """Serve the Viper icon for browsers that request /favicon.ico directly."""
+    return app.send_static_file("icons/favicon-32.png")
 
 
 @app.errorhandler(SupabaseAPIError)
@@ -284,7 +358,7 @@ def _start_checks(group: str = "all", slack_response_url: str = "") -> str:
             if slack_response_url:
                 counts = summary.get("counts", {})
                 _send_slack_command_result(slack_response_url,
-                    f"Viper {group} check finished: {counts.get('sites', 0)} sites, "
+                    f"Viper Keeper {group} check finished: {counts.get('sites', 0)} sites, "
                     f"{counts.get('alerted', 0)} alerts, {counts.get('delivery_errors', 0)} delivery errors.")
             if summary["counts"].get("delivery_errors", 0):
                 LOGGER.error("checker run finished with delivery errors: %s", summary)
@@ -293,7 +367,7 @@ def _start_checks(group: str = "all", slack_response_url: str = "") -> str:
         except Exception:
             LOGGER.exception("checker run failed")
             if slack_response_url:
-                _send_slack_command_result(slack_response_url, "Viper check failed. See Render logs for details.")
+                _send_slack_command_result(slack_response_url, "Viper Keeper check failed. See Render logs for details.")
         finally:
             _run_lock.release()
 
@@ -360,18 +434,18 @@ def save_notification_groups():
         channel_ids = list(dict.fromkeys(x.strip() for x in request.form.get(f"{group}_slack_channels", "").replace(";", ",").split(",") if x.strip()))
         if any(not re.fullmatch(r"[^\s@,]+@[^\s@,]+\.[^\s@,]+", email) for email in emails):
             flash(f"One or more {group} email addresses are invalid.", "error")
-            return redirect(url_for("dashboard"))
+            return redirect(url_for("settings"))
         if any(not re.fullmatch(r"[A-Z0-9]+", slack_id) for slack_id in slack_ids):
             flash(f"One or more {group} Slack user IDs are invalid.", "error")
-            return redirect(url_for("dashboard"))
+            return redirect(url_for("settings"))
         if any(not re.fullmatch(r"[CG][A-Z0-9]+", channel_id) for channel_id in channel_ids):
             flash(f"One or more {group} Slack channel IDs are invalid (use the channel ID, e.g. C0123ABCD, not its name).", "error")
-            return redirect(url_for("dashboard"))
+            return redirect(url_for("settings"))
         store.upsert_notification_group({"group_key": group, "email_recipients": emails,
                                          "slack_recipients": slack_ids, "slack_channels": channel_ids,
                                          "updated_at": datetime.now(timezone.utc).isoformat()})
     flash("Notification recipients saved for Commerce and Enrichment.", "success")
-    return redirect(url_for("dashboard"))
+    return redirect(url_for("settings"))
 
 
 SLASH_USAGE = ("Usage: `/viper-check [shopify|enrichment]` to run checks, or "
@@ -420,7 +494,7 @@ def _status_command_text(cfg, sites: list[Site], query: str, feed: str) -> str:
         url = status_url(host, site.site_key, feed)
         schedule = (f"{describe_cron(site.delta_cron)} · max {site.delta_max_duration_minutes} min"
                     if feed == "delta" and site.delta else
-                    "delta not enabled in Viper for this site" if feed == "delta" else
+                    "delta not enabled in Viper Keeper for this site" if feed == "delta" else
                     f"{describe_cron(site.cron)} · max {site.max_duration_minutes} min")
         header = f"*{site.site_key}* · {site.region} · {site.app} · {feed} feed\nSchedule: {schedule}"
         try:
@@ -459,7 +533,7 @@ def _answer_status_command(cfg, query: str, feed: str, response_url: str) -> Non
         message = _status_command_text(cfg, sites, query, feed)
     except Exception:
         LOGGER.exception("status command failed")
-        message = "Viper could not look up that status. See Render logs for details."
+        message = "Viper Keeper could not look up that status. See Render logs for details."
     _send_slack_command_result(response_url, message)
 
 
@@ -505,7 +579,7 @@ def slack_command():
     if not _valid_slack_response_url(response_url):
         abort(400)
     status = _start_checks(group, response_url)
-    reply = "A check is already running." if status == "already_running" else f"Viper {group} check started; results will appear on the dashboard."
+    reply = "A check is already running." if status == "already_running" else f"Viper Keeper {group} check started; results will appear on the dashboard."
     return jsonify({"response_type": "in_channel", "text": reply})
 
 
@@ -514,8 +588,9 @@ def dashboard():
     """Render current site status table from Supabase."""
     cfg = load_config()
     store = _store()
-    recorded = {(row.get("region", ""), row.get("site_key", "")): row
-                for row in _latest_by_site(store.latest_runs())}
+    history = store.latest_runs()
+    recorded = {(row.get("region", ""), row.get("site_key", "")): row for row in _latest_by_site(history)}
+    recent = _recent_runs(history)
     delta_recorded = ({(row.get("region", ""), row.get("site_key", "")): row for row in store.delta_runs()}
                       if hasattr(store, "delta_runs") else {})
     rows = []
@@ -524,6 +599,7 @@ def dashboard():
         row = dict(recorded.get(key, {}))
         row.update({"site_key": site.site_key, "region": site.region, "version": site.version,
                     "app": site.app, "cron": site.cron, "cron_description": describe_cron(site.cron),
+                    "max_duration_minutes": site.max_duration_minutes,
                     "delta": site.delta, "delta_cron": site.delta_cron,
                     "delta_max_duration_minutes": site.delta_max_duration_minutes,
                     "delta_cron_description": describe_cron(site.delta_cron) if site.delta else "",
@@ -533,17 +609,38 @@ def dashboard():
         row.setdefault("checked_at", "")
         row.setdefault("latest_entry", None)
         row.setdefault("alert_sent", False)
-        row.setdefault("status_url", f"https://{cfg.region_hosts[site.region]}/api/{site.site_key}/catalog/status")
+        row.setdefault("status_url", status_url(cfg.region_hosts[site.region], site.site_key))
+        row["app_group"] = "enrichment" if site.app == "enrichment" else "commerce"
+        row["group"] = _row_group(row["state"], row["delta_run"]["state"] if row["delta_run"] else None)
+        row["recent_runs"] = recent.get(key, [])
         rows.append(row)
-    counts: dict[str, int] = {}
-    for row in rows:
-        counts[row.get("state", "unknown")] = counts.get(row.get("state", "unknown"), 0) + 1
-    counts["delta_attention"] = sum(1 for row in rows if row["delta_run"]
-                                    and row["delta_run"]["state"] in DELTA_ATTENTION_STATES)
-    group_settings = {row["group_key"]: row for row in store.notification_groups()} if hasattr(store, "notification_groups") else {}
-    return render_template("index.html", rows=rows, counts=counts, group_settings=group_settings,
+    rows.sort(key=lambda row: (OVERVIEW_GROUPS.index(row["group"]), row["site_key"].lower()))
+    board = _board(rows, OVERVIEW_GROUPS, OVERVIEW_LABELS)
+    counts = {group: len(members) for group, _, members in board}
+    return render_template("index.html", rows=rows, counts=counts, board=board,
+                           headline=_overview_headline(counts, len(rows)),
                            csrf_token=_csrf_token(), region_options=sorted(cfg.region_hosts.items()),
                            last_checked=max((r.get("checked_at", "") for r in rows), default=""))
+
+
+@app.get("/docs")
+def docs():
+    """Feature, command and configuration reference for operators."""
+    cfg = load_config()
+    return render_template("docs.html", csrf_token=_csrf_token(), buffer_minutes=cfg.buffer_minutes,
+                           alert_channel=cfg.alert_channel, region_hosts=sorted(cfg.region_hosts.items()),
+                           recent_runs_length=RECENT_RUNS_LENGTH, status_match_limit=STATUS_MATCH_LIMIT)
+
+
+@app.get("/settings")
+def settings():
+    """Alert recipients per group and Slack setup reference."""
+    cfg = load_config()
+    store = _store()
+    group_settings = {row["group_key"]: row for row in store.notification_groups()}
+    return render_template("settings.html", group_settings=group_settings, csrf_token=_csrf_token(),
+                           alert_channel=cfg.alert_channel, slack_bot_configured=bool(cfg.slack_bot_token),
+                           fallback_channels=cfg.slack_channel_ids)
 
 
 @app.post("/sites")
@@ -610,10 +707,22 @@ def delete_site(region: str, site_key: str):
 def live_status():
     """Fetch and display the latest status API entry for every CSV site."""
     rows = _live_sites(load_config(), _store())
-    counts: dict[str, int] = {}
     for row in rows:
-        counts[row["state"]] = counts.get(row["state"], 0) + 1
-    return render_template("live_status.html", rows=rows, counts=counts,
+        delta_state = row["delta"]["state"] if row.get("delta") else None
+        row["app_group"] = "enrichment" if row["app"] == "enrichment" else "commerce"
+        if row["state"] in {"failure", "rejected"} or delta_state in {"failure", "rejected"}:
+            row["group"] = "attention"
+        elif row["state"] == "indexing" or delta_state == "indexing":
+            row["group"] = "indexing"
+        elif row["state"] == "success":
+            row["group"] = "success"
+        else:
+            row["group"] = "no_status"
+    rows.sort(key=lambda row: (LIVE_GROUPS.index(row["group"]), row["site_key"].lower()))
+    board = _board(rows, LIVE_GROUPS, LIVE_LABELS)
+    counts = {group: len(members) for group, _, members in board}
+    return render_template("live_status.html", rows=rows, counts=counts, board=board,
+                           headline=_live_headline(counts, len(rows)),
                            refreshed_at=datetime.now(timezone.utc).isoformat(),
                            csrf_token=_csrf_token())
 
@@ -648,8 +757,10 @@ def site_detail(site_key: str):
         delta_run.update({"delta_cron": configured_site.delta_cron,
                           "delta_cron_description": describe_cron(configured_site.delta_cron),
                           "delta_max_duration_minutes": configured_site.delta_max_duration_minutes})
+    ribbon = [] if history[0]["state"] == "no_data" and not history[0]["scheduled_time"] else \
+        sorted(history, key=lambda row: row.get("scheduled_time", ""))[-SITE_RIBBON_LENGTH:]
     return render_template("site.html", site_key=site_key, region=region or history[0].get("region"),
-                           rows=history, delta_run=delta_run, csrf_token=_csrf_token())
+                           rows=history, ribbon=ribbon, delta_run=delta_run, csrf_token=_csrf_token())
 
 
 @app.get("/api/sites")
