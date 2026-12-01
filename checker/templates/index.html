@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import site_board, ribbon, status, legend %}
+{% from "_macros.html" import site_board, ribbon, status, legend, row_toggle, row_menu %}
 {% block title %}Overview · Viper Keeper{% endblock %}
 {% block body_attrs %} data-refresh="60"{% endblock %}
 {% block content %}
@@ -44,11 +44,28 @@
         <thead><tr><th>Site</th><th>Schedule</th><th>Full feed</th><th>Recent runs</th><th>Delta feed</th><th>Alert</th><th><span class="sr-only">Actions</span></th></tr></thead>
         <tbody data-refresh-region="site-rows">
         {% for row in rows %}{% set entry = row.latest_entry or {} %}
-          <tr class="site-row" data-group="{{ row.group }}" data-app-group="{{ row.app_group }}"
+          <tr class="site-row" data-group="{{ row.group }}" data-app-group="{{ row.app_group }}" data-row-key="{{ row.region }}/{{ row.site_key }}"
               data-search="{{ (row.site_key ~ ' ' ~ row.region ~ ' ' ~ row.app)|lower }}">
             <td class="primary" data-l="Site">
-              <a class="site-link" href="/site/{{ row.site_key|urlencode }}?region={{ row.region|urlencode }}">{{ row.site_key }}</a>
-              <span class="meta"><span>{{ row.region }}</span><span>{{ row.version }}</span><span class="app-name">{{ row.app }}</span></span>
+              <div class="row-head">
+                <div class="row-title">
+                  <a class="site-link" href="/site/{{ row.site_key|urlencode }}?region={{ row.region|urlencode }}">{{ row.site_key }}</a>
+                  <span class="meta"><span>{{ row.region }}</span><span>{{ row.version }}</span><span class="app-name">{{ row.app }}</span></span>
+                  <span class="row-summary"><span class="sum-label">Full</span>{{ status(row.state) }}<span class="sum-label">Delta</span>{% if row.delta_run %}{{ status(row.delta_run.state) }}{% else %}<span class="muted">Off</span>{% endif %}{% if row.alert_sent or (row.delta_run and row.delta_run.alert_sent) %}<span class="alert-sent">Alert sent</span>{% endif %}</span>
+                </div>
+                <span class="row-tools">
+                  {% call row_menu(row.site_key) %}
+                    <a href="/site/{{ row.site_key|urlencode }}?region={{ row.region|urlencode }}">Run history</a>
+                    <a href="{{ row.status_url }}" target="_blank" rel="noopener">Full status API</a>
+                    {% if row.delta_run %}<a href="{{ row.delta_run.status_url }}" target="_blank" rel="noopener">Delta status API</a>{% endif %}
+                    <form action="{{ url_for('delete_site', region=row.region, site_key=row.site_key) }}" method="post" data-confirm="Stop monitoring {{ row.site_key }} ({{ row.region }})? Its run history is kept." onsubmit="return confirm(this.dataset.confirm);">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                      <button class="text-danger" type="submit">Delete site</button>
+                    </form>
+                  {% endcall %}
+                  {{ row_toggle(row.site_key) }}
+                </span>
+              </div>
             </td>
             <td data-l="Schedule"><span>{{ row.cron_description }}</span><span class="sub">Max {{ row.max_duration_minutes }} min</span></td>
             <td data-l="Full feed">
@@ -66,7 +83,7 @@
               {% else %}<span class="muted">Off</span>{% endif %}
             </td>
             <td data-l="Alert">{% if row.alert_sent or (row.delta_run and row.delta_run.alert_sent) %}<span class="alert-sent">Sent</span>{% if row.delta_run and row.delta_run.alert_sent and not row.alert_sent %}<span class="sub">for delta</span>{% endif %}{% else %}<span class="muted">None</span>{% endif %}</td>
-            <td data-l="Links">
+            <td class="actions-cell" data-l="Links">
               <div class="actions">
                 <a href="{{ row.status_url }}" target="_blank" rel="noopener">Full API</a>
                 {% if row.delta_run %}<a href="{{ row.delta_run.status_url }}" target="_blank" rel="noopener">Delta API</a>{% endif %}

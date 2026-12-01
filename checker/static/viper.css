@@ -78,6 +78,9 @@ code { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: var
 .signout { order: 2; }
 .topnav { order: 1; }
 .icon-sun { display: none; }
+.menu-toggle { display: none; }
+.site-menu { display: contents; }
+.row-summary, .row-tools { display: none; }
 :root[data-theme=dark] .icon-sun { display: block; }
 :root[data-theme=dark] .icon-moon { display: none; }
 @media (prefers-color-scheme: dark) {
@@ -248,8 +251,16 @@ dialog.modal::backdrop { background: color-mix(in srgb, #100221 60%, transparent
 }
 @media (max-width: 720px) {
   main { padding-block: 22px 36px; }
-  .topnav { order: 3; width: 100%; height: 42px; }
-  .theme-toggle, .signout { order: 2; }
+  /* Header: logo, theme switch and ☰; nav and Sign out open as a panel. */
+  .theme-toggle { order: 2; }
+  .menu-toggle { order: 2; display: inline-grid; place-items: center; width: 40px; height: 40px; border: 1px solid var(--rule-strong); border-radius: 8px; background: var(--surface); color: var(--ink); cursor: pointer; }
+  .menu-toggle svg { width: 20px; height: 20px; }
+  .site-menu { display: none; order: 3; width: 100%; padding: 4px 0 14px; }
+  .topbar.is-menu-open .site-menu { display: grid; gap: 10px; }
+  .site-menu .topnav { flex-direction: column; gap: 0; }
+  .site-menu .topnav a { min-height: 46px; padding-left: 12px; border-bottom: 0; border-left: 3px solid transparent; font-size: 16px; }
+  .site-menu .topnav a.active { border-left-color: var(--brand); background: var(--panel); }
+  .site-menu .signout .button { width: 100%; }
   .heading { flex-direction: column; align-items: stretch; }
   .board-group { flex-basis: 40%; min-width: 0; padding: 12px 12px 14px 0; border-right: 0; }
   .board-group + .board-group { padding-left: 0; }
@@ -270,7 +281,34 @@ dialog.modal::backdrop { background: color-mix(in srgb, #100221 60%, transparent
   td.primary::before { display: none; }
   td.primary > * { grid-column: 1; }
   .site-link, .message { max-width: none; }
+
+  /* Collapsible rows: the card shows the title and a status line; details open on tap. */
+  .row-head { display: flex; align-items: flex-start; gap: 8px; }
+  .row-title { flex: 1; min-width: 0; }
+  .row-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 8px; font-size: 14px; }
+  .sum-label { color: var(--muted); font-size: 12px; font-weight: 700; margin-right: -4px; }
+  .row-summary .status { font-size: 13px; }
+  .row-summary .alert-sent { font-size: 13px; }
+  .row-tools { display: flex; align-items: center; gap: 2px; flex: none; margin-top: -6px; }
+  tr[data-row-key] > td.primary { cursor: pointer; padding-bottom: 0; }
+  tr[data-row-key] > td:not(.primary) { display: none; }
+  tr[data-row-key].is-open > td:not(.primary):not(.actions-cell) { display: grid; }
+  tr[data-row-key].is-open > td.primary { padding-bottom: 10px; }
+  tr[data-row-key].is-open > td:not(.primary) { margin-left: 2px; }
+  td.actions-cell { display: none !important; }
+  .row-toggle, .row-menu > summary { display: grid; place-items: center; width: 40px; height: 40px; border: 0; border-radius: 8px; background: none; color: var(--muted); cursor: pointer; list-style: none; }
+  .row-menu > summary::-webkit-details-marker { display: none; }
+  .row-toggle:hover, .row-menu > summary:hover, .row-menu[open] > summary { background: var(--panel); color: var(--ink); }
+  .row-toggle svg, .row-menu svg { width: 20px; height: 20px; transition: transform .15s; }
+  tr.is-open .row-toggle svg { transform: rotate(180deg); }
+  .row-menu { position: relative; }
+  .menu-panel { position: absolute; right: 0; top: 42px; z-index: 10; display: grid; min-width: 200px; padding: 6px; border: 1px solid var(--rule-strong); border-radius: 10px; background: var(--bg); box-shadow: 0 10px 30px color-mix(in srgb, #100221 25%, transparent); }
+  .menu-panel a, .menu-panel button { display: flex; align-items: center; min-height: 44px; padding: 0 12px; border-radius: 7px; color: var(--ink); font-size: 15px; font-weight: 600; text-align: left; }
+  .menu-panel a:hover, .menu-panel button:hover { background: var(--panel); text-decoration: none; }
+  .menu-panel form { margin: 0; border-top: 1px solid var(--rule); margin-top: 4px; padding-top: 4px; }
+  .menu-panel button { width: 100%; color: var(--bad); }
 }
+@media (prefers-reduced-motion: reduce) { .row-toggle svg { transition: none; } }
 .sub time, .ribbon-axis time { white-space: nowrap; }
 
 /* Docs */

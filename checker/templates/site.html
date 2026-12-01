@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import status, tone, legend %}
+{% from "_macros.html" import status, tone, legend, row_toggle %}
 {% block title %}{{ site_key }} · Viper Keeper{% endblock %}
 {% block content %}
 <main class="wrap">
@@ -53,10 +53,18 @@
       <table>
         <thead><tr><th>State</th><th>Scheduled</th><th>Checked</th><th>API entry</th><th>Alert</th><th>Message</th></tr></thead>
         <tbody>{% for row in rows %}{% set entry = row.latest_entry or {} %}
-          <tr>
-            <td class="primary" data-l="State">{{ status(row.state) }}
-              {% if row.state == 'pending' %}<span class="sub">Within its allowed run time</span>
-              {% elif row.recovered_by_scheduled_time %}<span class="sub">Recovered by a later run</span>{% endif %}</td>
+          <tr data-row-key="{{ row.scheduled_time }}">
+            <td class="primary" data-l="State">
+              <div class="row-head">
+                <div class="row-title">
+                  {{ status(row.state) }}
+                  {% if row.state == 'pending' %}<span class="sub">Within its allowed run time</span>
+                  {% elif row.recovered_by_scheduled_time %}<span class="sub">Recovered by a later run</span>{% endif %}
+                  <span class="row-summary"><time class="ist-time" data-utc="{{ row.scheduled_time }}">{{ row.scheduled_time }}</time>{% if row.alert_sent %}<span class="alert-sent">Alert sent</span>{% endif %}</span>
+                </div>
+                <span class="row-tools">{{ row_toggle(row.scheduled_time) }}</span>
+              </div>
+            </td>
             <td data-l="Scheduled"><time class="ist-time" data-utc="{{ row.scheduled_time }}">{{ row.scheduled_time }}</time></td>
             <td data-l="Checked"><time class="ist-time" data-utc="{{ row.checked_at }}">{{ row.checked_at }}</time></td>
             <td data-l="API entry">{% if entry %}{{ entry.status or "Unknown" }}{% if entry.code is defined %} {{ entry.code }}{% endif %}{% else %}<span class="muted">No entry for this run</span>{% endif %}</td>

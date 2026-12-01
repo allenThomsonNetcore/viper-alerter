@@ -63,6 +63,10 @@ def test_dashboard_renders_mobile_table(monkeypatch):
     assert b"Full feed" in response.data and b"Delta feed" in response.data
     assert b'data-refresh="60"' in response.data and b'http-equiv="refresh"' not in response.data
     assert b"icons/favicon-32.png" in response.data
+    # Phone layout: collapsible rows with a ⋮ actions menu, and the ☰ nav menu.
+    assert b'data-row-key="sg/test-site"' in response.data
+    assert b'class="row-menu"' in response.data and b'class="row-toggle"' in response.data
+    assert b'class="menu-toggle"' in response.data and b'id="site-menu"' in response.data
     from checker import __version__
     assert f"v{__version__}".encode() in response.data
     assert b"Every 3 hours at minute 00 UTC" in response.data
