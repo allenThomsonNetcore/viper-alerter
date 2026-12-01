@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from flask import Flask, abort, flash, jsonify, redirect, render_template, request, session, url_for
 
 from checker import __version__
+from checker.changelog import CHANGELOG
 from checker.config import load_config
 from checker.csv_loader import (SITE_FIELDS, GoogleSheetLoader, LocalLoader, ObjectStorageLoader, Site,
                                 describe_cron, merge_site_configs, parse_sites, site_config_record)
@@ -621,6 +622,20 @@ def dashboard():
                            headline=_overview_headline(counts, len(rows)),
                            csrf_token=_csrf_token(), region_options=sorted(cfg.region_hosts.items()),
                            last_checked=max((r.get("checked_at", "") for r in rows), default=""))
+
+
+@app.get("/changelog")
+def changelog():
+    """Release notes, newest first."""
+    releases = []
+    for release in CHANGELOG:
+        try:
+            released = datetime.strptime(release["date"], "%Y-%m-%d")
+            label = f"{released.day} {released:%B %Y}"
+        except ValueError:
+            label = release["date"]
+        releases.append({**release, "date_label": label})
+    return render_template("changelog.html", releases=releases, csrf_token=_csrf_token())
 
 
 @app.get("/docs")

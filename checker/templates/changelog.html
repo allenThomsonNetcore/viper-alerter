@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Changelog · Viper Keeper{% endblock %}
+{% block content %}
+<main class="wrap">
+  <section class="heading">
+    <div class="heading-text">
+      <h1>Changelog</h1>
+      <p class="heading-sub">What's new in each Viper Keeper release. For how everything works, see the <a href="/docs">docs</a>.</p>
+    </div>
+  </section>
+
+  {% for release in releases %}
+  <section class="release" id="v{{ release.version }}">
+    <header class="release-head">
+      <h2>Version {{ release.version }}</h2>
+      <time class="muted" datetime="{{ release.date }}">{{ release.date_label }}</time>
+      {% if release.version == app_version %}<span class="release-current">Current</span>{% endif %}
+    </header>
+    <ul class="release-changes">
+      {% for change in release.changes %}
+      <li>
+        <h3>{{ change.heading }}</h3>
+        <p>{{ change.description }}{% if change.docs %} <a href="/docs#{{ change.docs }}">Read the docs</a>{% endif %}</p>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endfor %}
+</main>
+{% endblock %}

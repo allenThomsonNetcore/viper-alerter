@@ -1,4 +1,4 @@
-site_key,region,cron,max_duration_minutes,version,app
+site_key,region,cron,max_duration_minutes,version,app,delta,delta_cron,delta_max_duration_minutes
 ss-unbxd-aus-shoplc-shopify-prod818081783425717,us,10 */3 * * *,120,v2,shopify
 ss-unbxd-aanz-Bsr-Billy-Guyatts-prod35741769069504,au,44 */3 * * *,120,v2,shopify
 ss-unbxd-aanz-bsr-stancash-prod35741749718105,au,0 * * * *,120,v2,shopify
@@ -23,7 +23,6 @@ ss-unbxd-aapac-prod-bigPharmacy69661758605295,sg,0 * * * *,120,v1,shopify
 ss-unbxd-prod-mariobadescushopify-com811531675083203,us-gcp,44 */4 * * *,120,v1,shopify
 ss-unbxd-TradeTools-Prod30861638503743,au,59 */3 * * *,120,v1,bigcommerce
 ss-unbxd-prod-supertails43231684495044,sg,6 */4 * * *,120,v1,shopify
-ss-unbxd-prod-doctoroncall41531679484943,sg,*/30 * * * *,120,v1,shopify
 ss-unbxd-aapac-prod-BigCaring-estore69661758605138,sg,0 */1 * * *,120,v1,shopify
 ss-unbxd-ganz-Zamelsprod18071751637447,anz-gcp,*/30 * * * *,60,v1,shopify
 ss-unbxd-aanz-prod-emraldlabs12271726723097,au,52 */3 * * *,120,v1,shopify

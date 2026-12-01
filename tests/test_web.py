@@ -250,3 +250,21 @@ def test_docs_page_lists_commands_and_live_config(monkeypatch):
     assert b"feed-g-anz.unbxd.io" in response.data      # region table comes from config
     assert b"Now 20." in response.data                  # live BUFFER_MINUTES
     assert b'href="/docs" class="active"' in response.data
+
+
+def test_changelog_page_lists_current_release_with_docs_links(monkeypatch):
+    from checker import __version__, web
+    from checker.changelog import CHANGELOG
+    monkeypatch.setattr(web, "load_config", lambda: Config(dashboard_user="operator", dashboard_password="secret",
+                                                           flask_secret_key="test-key"))
+    web.app.secret_key = "test-key"
+    client = web.app.test_client()
+    with client.session_transaction() as state:
+        state["viper_authenticated"] = True
+        state["csrf_token"] = "csrf"
+    response = client.get("/changelog")
+    assert response.status_code == 200
+    assert CHANGELOG[0]["version"] == __version__          # newest entry matches the shown version
+    assert b"Version 1.1.0" in response.data and b"Current" in response.data
+    assert b"Slack command" in response.data and b'href="/docs#slack"' in response.data
+    assert b'href="/changelog"' in response.data           # version label links here
