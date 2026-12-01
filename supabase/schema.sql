@@ -43,13 +43,47 @@ create table if not exists public.site_configs (
     cron text not null,
     max_duration_minutes integer not null default 120 check (max_duration_minutes > 0),
     version text not null check (version in ('v1', 'v2')),
-    app text not null check (app in ('shopify', 'bigcommerce')),
+    app text not null check (app in ('shopify', 'bigcommerce', 'enrichment')),
     is_enabled boolean not null default true,
     created_at timestamptz not null default now(),
     primary key (region, site_key)
 );
 
 alter table public.site_configs add column if not exists is_enabled boolean not null default true;
+alter table public.site_configs add column if not exists delta boolean not null default false;
+alter table public.site_configs add column if not exists delta_cron text;
+alter table public.site_configs add column if not exists delta_max_duration_minutes integer not null default 120
+    check (delta_max_duration_minutes > 0);
+
+-- Latest delta-indexing observation per site, evaluated against site_configs.delta_cron.
+create table if not exists public.delta_runs (
+    region text not null,
+    site_key text not null,
+    version text not null,
+    app text not null,
+    checked_at timestamptz not null,
+    state text not null,
+    status_url text not null,
+    scheduled_time timestamptz,
+    latest_entry jsonb,
+    alert_sent boolean not null default false,
+    alert_episode_key text,
+    error_message text,
+    primary key (region, site_key)
+);
+alter table public.delta_runs add column if not exists scheduled_time timestamptz;
+alter table public.site_configs drop constraint if exists site_configs_app_check;
+alter table public.site_configs add constraint site_configs_app_check check (app in ('shopify', 'bigcommerce', 'enrichment'));
+
+create table if not exists public.notification_groups (
+    group_key text primary key check (group_key in ('commerce', 'enrichment')),
+    email_recipients text[] not null default '{}',
+    slack_recipients text[] not null default '{}',
+    slack_channels text[] not null default '{}',
+    updated_at timestamptz not null default now()
+);
+
+alter table public.notification_groups add column if not exists slack_channels text[] not null default '{}';
 
 create index if not exists alert_deliveries_run_idx
     on public.alert_deliveries (region, site_key, scheduled_time);
@@ -67,3 +101,7 @@ grant usage on schema public to service_role;
 grant select, insert, update, delete on public.site_runs to service_role;
 grant select, insert, update, delete on public.alert_deliveries to service_role;
 grant select, insert, update, delete on public.site_configs to service_role;
+alter table public.notification_groups enable row level security;
+grant select, insert, update, delete on public.notification_groups to service_role;
+alter table public.delta_runs enable row level security;
+grant select, insert, update, delete on public.delta_runs to service_role;

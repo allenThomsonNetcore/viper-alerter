@@ -59,6 +59,35 @@ class Site:
     max_duration_minutes: int
     version: str = "v1"
     app: str = "shopify"
+    delta: bool = False
+    delta_cron: str = ""
+    delta_max_duration_minutes: int = 120
+
+
+DELTA_TRUE = {"yes", "y", "true", "1"}
+DELTA_FALSE = {"no", "n", "false", "0", ""}
+
+
+SITE_FIELDS = ["site_key", "region", "cron", "max_duration_minutes", "version", "app",
+               "delta", "delta_cron", "delta_max_duration_minutes"]
+
+
+def site_config_record(site: Site, is_enabled: bool = True) -> dict[str, object]:
+    """Serialize a site for the dashboard-managed site_configs table."""
+    return {"site_key": site.site_key, "region": site.region, "cron": site.cron,
+            "max_duration_minutes": site.max_duration_minutes, "version": site.version, "app": site.app,
+            "delta": site.delta, "delta_cron": site.delta_cron or None,
+            "delta_max_duration_minutes": site.delta_max_duration_minutes, "is_enabled": is_enabled}
+
+
+def parse_delta(value: object) -> bool | None:
+    """Return the delta flag for a CSV/dashboard value, or None when invalid."""
+    text = str(value if value is not None else "").strip().lower()
+    if text in DELTA_TRUE:
+        return True
+    if text in DELTA_FALSE:
+        return False
+    return None
 
 
 def parse_sites(content: str, region_hosts: dict[str, str]) -> tuple[list[Site], list[str]]:
@@ -84,8 +113,8 @@ def parse_sites(content: str, region_hosts: dict[str, str]) -> tuple[list[Site],
         if version not in {"v1", "v2"}:
             errors.append(f"line {line}: version must be v1 or v2")
             continue
-        if app not in {"shopify", "bigcommerce"}:
-            errors.append(f"line {line}: app must be shopify or bigcommerce")
+        if app not in {"shopify", "bigcommerce", "enrichment"}:
+            errors.append(f"line {line}: app must be shopify, bigcommerce, or enrichment")
             continue
         if not croniter.is_valid(expr):
             errors.append(f"line {line}: invalid cron {expr}")
@@ -101,8 +130,28 @@ def parse_sites(content: str, region_hosts: dict[str, str]) -> tuple[list[Site],
         except ValueError:
             errors.append(f"line {line}: max_duration_minutes must be a positive integer")
             continue
+        delta = parse_delta(row.get("delta", ""))
+        if delta is None:
+            errors.append(f"line {line}: delta must be yes or no")
+            continue
+        delta_cron, delta_duration = "", 120
+        if delta:
+            delta_cron = row.get("delta_cron", "")
+            if not delta_cron:
+                errors.append(f"line {line}: delta_cron is required when delta is yes")
+                continue
+            if not croniter.is_valid(delta_cron):
+                errors.append(f"line {line}: invalid delta_cron {delta_cron}")
+                continue
+            try:
+                delta_duration = int(row.get("delta_max_duration_minutes") or "120")
+                if delta_duration < 1:
+                    raise ValueError
+            except ValueError:
+                errors.append(f"line {line}: delta_max_duration_minutes must be a positive integer")
+                continue
         seen.add(key)
-        sites.append(Site(site_key, region, expr, duration, version, app))
+        sites.append(Site(site_key, region, expr, duration, version, app, delta, delta_cron, delta_duration))
     return sites, errors
 
 
@@ -110,13 +159,16 @@ def merge_site_configs(sites: list[Site], records: list[dict[str, object]],
                       region_hosts: dict[str, str]) -> tuple[list[Site], list[str]]:
     """Merge dashboard overrides and suppress sites disabled from the dashboard."""
     output = io.StringIO()
-    fields = ["site_key", "region", "cron", "max_duration_minutes", "version", "app"]
+    fields = SITE_FIELDS
     writer = csv.DictWriter(output, fieldnames=fields)
     writer.writeheader()
     disabled = {(str(record.get("region", "")), str(record.get("site_key", "")))
                 for record in records if record.get("is_enabled") is False}
     active_records = [record for record in records if record.get("is_enabled") is not False]
-    writer.writerows({field: record.get(field, "") for field in fields} for record in active_records)
+    writer.writerows({field: ("yes" if record.get(field) is True else "no" if record.get(field) is False
+                              else record.get(field) or "")
+                      if field == "delta" else record.get(field, "") for field in fields}
+                     for record in active_records)
     managed_sites, errors = parse_sites(output.getvalue(), region_hosts)
     merged = {(site.region, site.site_key): site for site in sites
               if (site.region, site.site_key) not in disabled}

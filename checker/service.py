@@ -12,10 +12,10 @@ from typing import Any
 from checker.config import Config
 from checker.csv_loader import LocalLoader, ObjectStorageLoader, GoogleSheetLoader, merge_site_configs, parse_sites
 from checker.emailjs_notifier import EmailJSNotifier
-from checker.evaluator import evaluate, schedule_times
-from checker.notifiers import (SlackWebhookNotifier, SlackWebAPINotifier, alert_text, expected_cause,
-                               format_epoch_ms_ist, format_ist)
-from checker.status_client import StatusClient
+from checker.evaluator import evaluate, evaluate_delta, schedule_times
+from checker.notifiers import (SlackWebhookNotifier, SlackWebAPINotifier, alert_text, delta_alert_text,
+                               expected_cause, format_epoch_ms_ist, format_ist)
+from checker.status_client import StatusClient, status_url as build_status_url
 from checker.supabase_store import SupabaseStore
 
 LOGGER = logging.getLogger("viper.service")
@@ -50,12 +50,29 @@ def _notifiers(cfg: Config) -> dict[str, Any]:
     if cfg.alert_channel in {"email", "both"}:
         channels["emailjs"] = EmailJSNotifier(cfg)
     if cfg.alert_channel in {"slack", "both"}:
-        if cfg.slack_bot_token and cfg.slack_recipient_ids:
-            channels["slack"] = SlackWebAPINotifier(cfg.slack_bot_token, cfg.slack_recipient_ids)
+        if cfg.slack_bot_token and (cfg.slack_recipient_ids or cfg.slack_channel_ids):
+            channels["slack"] = SlackWebAPINotifier(cfg.slack_bot_token, cfg.slack_recipient_ids,
+                                                    cfg.slack_channel_ids)
         elif cfg.slack_webhook_url:
             channels["slack"] = SlackWebhookNotifier(cfg.slack_webhook_url)
         else:
-            raise ValueError("Set SLACK_BOT_TOKEN and SLACK_RECIPIENT_IDS when ALERT_CHANNEL is slack or both")
+            raise ValueError("Set SLACK_BOT_TOKEN and SLACK_RECIPIENT_IDS or SLACK_CHANNEL_IDS "
+                             "when ALERT_CHANNEL is slack or both")
+    return channels
+
+
+def _group_notifiers(cfg: Config, group_settings: dict[str, dict[str, Any]], app: str) -> dict[str, Any]:
+    group = "enrichment" if app == "enrichment" else "commerce"
+    settings = group_settings.get(group, {})
+    channels: dict[str, Any] = {}
+    if cfg.alert_channel in {"email", "both"} and settings.get("email_recipients"):
+        group_cfg = Config(**{**cfg.__dict__, "emailjs_to_email": ", ".join(settings["email_recipients"])})
+        channels["emailjs"] = EmailJSNotifier(group_cfg)
+    slack_users = settings.get("slack_recipients") or []
+    # Group channels win; fall back to SLACK_CHANNEL_IDS when the group has none.
+    slack_channels = settings.get("slack_channels") or cfg.slack_channel_ids
+    if cfg.alert_channel in {"slack", "both"} and (slack_users or slack_channels) and cfg.slack_bot_token:
+        channels["slack"] = SlackWebAPINotifier(cfg.slack_bot_token, slack_users, slack_channels)
     return channels
 
 
@@ -108,7 +125,7 @@ def _send_recovery(store: SupabaseStore, notifiers: dict[str, Any], *, site: Any
                    incident_state: str, incident_scheduled: datetime,
                    recovered_scheduled: datetime, latest_entry: dict[str, Any],
                    checked_at: datetime, episode_key: str, status_url: str,
-                   dry_run: bool = False) -> bool:
+                   dry_run: bool = False, email_recipients: list[str] | None = None) -> bool:
     """Notify that a later successful run recovered an earlier run incident."""
     incident_time = format_ist(incident_scheduled)
     recovered_time = format_ist(recovered_scheduled)
@@ -137,6 +154,7 @@ def _send_recovery(store: SupabaseStore, notifiers: dict[str, Any], *, site: Any
         "latest_status": api_status,
         "expected_cause": expected_cause(incident_state),
         "status_url": status_url,
+        "_email_recipients": ", ".join(email_recipients or []),
     }
     return _deliver(
         store, notifiers, key=recovery_key,
@@ -147,14 +165,102 @@ def _send_recovery(store: SupabaseStore, notifiers: dict[str, Any], *, site: Any
     )
 
 
-def run_checks(cfg: Config, *, now: datetime | None = None) -> dict[str, Any]:
+def _check_delta(store: SupabaseStore, notifiers: dict[str, Any], cfg: Config, site: Any,
+                 history: list[dict[str, Any]], checked_at: datetime,
+                 email_recipients: list[str]) -> dict[str, Any]:
+    """Evaluate the latest delta upload, alert once per failure episode, and send recovery."""
+    status_url = build_status_url(cfg.region_hosts[site.region], site.site_key, "delta")
+    result = evaluate_delta(site, history, checked_at, cfg.buffer_minutes)
+    state = result["state"]
+    entry = result.get("latest_entry") or {}
+    prior = store.get_delta_run(site.region, site.site_key) or {}
+    prior_state, prior_episode = prior.get("state"), prior.get("alert_episode_key")
+    record = {
+        "region": site.region, "site_key": site.site_key, "version": site.version, "app": site.app,
+        "checked_at": checked_at.isoformat(), "state": state, "status_url": status_url,
+        "scheduled_time": result["scheduled_time"].isoformat(),
+        "latest_entry": entry or None, "alert_sent": bool(prior.get("alert_sent")) and bool(prior_episode),
+        "alert_episode_key": prior_episode, "error_message": None,
+    }
+    outcome = {"state": state, "alerted": False, "delivery_error": False}
+    delivery_record = {"region": site.region, "site_key": site.site_key, "scheduled_time": None}
+    if state in ALERT_STATES:
+        # Repeated failures of the same kind are one episode, so a delta feed that
+        # uploads every few minutes does not send an alert for every upload.
+        episode_key = (prior_episode if prior_state == state and prior_episode else
+                       _digest([site.region, site.site_key, "delta", state, checked_at.isoformat()]))
+        record["alert_episode_key"] = episode_key
+        if store.get_delivery(episode_key):
+            # Every channel already received this episode's alert.
+            record["alert_sent"] = True
+            store.upsert_delta_run(record)
+            return outcome
+        subject, body = delta_alert_text(site, result, status_url, checked_at)
+        try:
+            sent = _deliver(store, notifiers, key=episode_key,
+                            record={**delivery_record, "kind": "delta_alert"}, subject=subject, body=body,
+                            details={"site_key": site.site_key, "region": site.region,
+                                     "version": site.version, "app": site.app,
+                                     "state": f"delta {state}",
+                                     "scheduled_time": format_ist(result["scheduled_time"]),
+                                     "checked_at": format_ist(checked_at),
+                                     "api_timestamp": format_epoch_ms_ist(entry.get("timeStamp")),
+                                     "expected_cause": ("No delta upload after the expected delta run"
+                                                        if state == "missing" else "—"),
+                                     "status_url": status_url,
+                                     "_email_recipients": ", ".join(email_recipients)},
+                            dry_run=cfg.dry_run)
+        except Exception as exc:
+            outcome["delivery_error"] = True
+            sent = bool(getattr(exc, "delivered", False))
+            record["error_message"] = f"delta alert delivery failed: {exc}"
+            LOGGER.exception("delta alert delivery failed for %s [%s]", site.site_key, site.region)
+        outcome["alerted"] = sent
+        record["alert_sent"] = bool(sent or store.get_delivery(episode_key))
+    elif state == "ok" and prior_episode:
+        recovery_key = _digest([prior_episode, "recovered"])
+        code_text = f" · {entry['code']}" if entry.get("code") is not None else ""
+        body = (f"Delta indexing previously showed {prior_state or 'a failure'} and the latest delta upload has succeeded.\n"
+                f"Latest delta status: {entry.get('status', 'success')}"
+                f"{code_text}.\n"
+                f"Status URL: {status_url}")
+        try:
+            sent = _deliver(store, notifiers, key=recovery_key,
+                            record={**delivery_record, "kind": "delta_recovered"},
+                            subject=f"Delta indexing alert: recovered - {site.site_key} [{site.region}]",
+                            body=body,
+                            details={"site_key": site.site_key, "region": site.region,
+                                     "version": site.version, "app": site.app, "state": "delta recovered",
+                                     "scheduled_time": format_ist(result["scheduled_time"]),
+                                     "checked_at": format_ist(checked_at),
+                                     "api_timestamp": format_epoch_ms_ist(entry.get("timeStamp")),
+                                     "expected_cause": "—", "status_url": status_url,
+                                     "_email_recipients": ", ".join(email_recipients)},
+                            dry_run=cfg.dry_run)
+        except Exception as exc:
+            outcome["delivery_error"] = True
+            sent = bool(getattr(exc, "delivered", False))
+            record["error_message"] = f"delta recovery delivery failed: {exc}"
+            LOGGER.exception("delta recovery delivery failed for %s [%s]", site.site_key, site.region)
+        # Keep the episode until recovery is confirmed so a failed send retries next poll.
+        if sent or store.get_delivery(recovery_key):
+            record["alert_episode_key"], record["alert_sent"] = None, True
+            outcome["alerted"] = bool(sent)
+    elif state == "ok":
+        record["alert_sent"] = False
+    store.upsert_delta_run(record)
+    LOGGER.info("site=%s region=%s feed=delta state=%s alert_sent=%s",
+                site.site_key, site.region, state, record["alert_sent"])
+    return outcome
+
+
+def run_checks(cfg: Config, *, now: datetime | None = None, group: str = "all") -> dict[str, Any]:
     """Fetch, evaluate and persist the previous and latest run per site."""
     checked_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if not cfg.supabase_url or not cfg.supabase_service_role_key:
         raise ValueError("Supabase persistence is required (set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)")
     store = SupabaseStore(cfg.supabase_url, cfg.supabase_service_role_key, cfg.request_timeout)
     store.prune((checked_at - timedelta(days=7)).isoformat())
-    notifiers = _notifiers(cfg)
     csv_path = cfg.site_csv_path
     try:
         content = _loader(cfg).load(csv_path)
@@ -164,8 +270,14 @@ def run_checks(cfg: Config, *, now: datetime | None = None) -> dict[str, Any]:
     else:
         sites, config_errors = parse_sites(content, cfg.region_hosts)
     sites, managed_errors = merge_site_configs(sites, store.site_configs(), cfg.region_hosts)
+    group_settings = {row["group_key"]: row for row in store.notification_groups()}
     config_errors.extend(managed_errors)
-    counts: dict[str, Any] = {"sites": len(sites), "ok": 0, "pending": 0,
+    if group == "commerce":
+        sites = [site for site in sites if site.app in {"shopify", "bigcommerce"}]
+    elif group == "enrichment":
+        sites = [site for site in sites if site.app == "enrichment"]
+    counts: dict[str, Any] = {"sites": len(sites), "delta_sites": sum(1 for site in sites if site.delta),
+                              "ok": 0, "pending": 0,
                               "alerted": 0, "checker_errors": 0,
                               "config_errors": len(config_errors), "delivery_errors": 0}
 
@@ -174,31 +286,57 @@ def run_checks(cfg: Config, *, now: datetime | None = None) -> dict[str, Any]:
     if config_errors:
         fingerprint = _digest(sorted(config_errors))
         key = _digest(["config_error", fingerprint])
-        _deliver(store, notifiers, key=key,
+        _deliver(store, _notifiers(cfg), key=key,
                  record={"kind": "config_error", "region": "all", "site_key": "", "scheduled_time": None},
                  subject="Indexing alert: config_error",
                  body="Invalid site CSV rows:\n" + "\n".join(config_errors), dry_run=cfg.dry_run)
 
     client = StatusClient(cfg.request_timeout)
-    def fetch(site):
-        return site, client.fetch(cfg.region_hosts[site.region], site.site_key)
 
     results: list[tuple[Any, list[dict[str, Any]] | Exception]] = []
+    delta_results: list[tuple[Any, list[dict[str, Any]] | Exception]] = []
     with ThreadPoolExecutor(max_workers=cfg.max_workers) as pool:
-        futures = {pool.submit(fetch, site): site for site in sites}
+        futures = {pool.submit(client.fetch, cfg.region_hosts[site.region], site.site_key): (site, results)
+                   for site in sites}
+        futures.update({pool.submit(client.fetch, cfg.region_hosts[site.region], site.site_key, "delta"):
+                        (site, delta_results) for site in sites if site.delta})
         for future in as_completed(futures):
-            site = futures[future]
+            site, bucket_list = futures[future]
             try:
-                _, history = future.result()
-                results.append((site, history))
+                bucket_list.append((site, future.result()))
             except Exception as exc:
-                results.append((site, exc))
+                bucket_list.append((site, exc))
 
-    checker_errors: dict[str, list[tuple[Any, Exception]]] = {}
-    for site, result_or_error in results:
+    # Each entry is (site, error, feed) where feed is "full" or "delta".
+    checker_errors: dict[str, list[tuple[Any, Exception, str]]] = {}
+    for site, result_or_error in delta_results:
+        recipients = group_settings.get("enrichment" if site.app == "enrichment" else "commerce",
+                                        {}).get("email_recipients", [])
         if isinstance(result_or_error, Exception):
             counts["checker_errors"] += 1
-            checker_errors.setdefault(site.region, []).append((site, result_or_error))
+            checker_errors.setdefault(site.region, []).append((site, result_or_error, "delta"))
+            prior = store.get_delta_run(site.region, site.site_key) or {}
+            store.upsert_delta_run({
+                "region": site.region, "site_key": site.site_key, "version": site.version, "app": site.app,
+                "checked_at": checked_at.isoformat(), "state": "checker_error",
+                "status_url": build_status_url(cfg.region_hosts[site.region], site.site_key, "delta"),
+                "latest_entry": None,
+                "alert_sent": bool(prior.get("alert_sent")) and bool(prior.get("alert_episode_key")),
+                "alert_episode_key": prior.get("alert_episode_key"), "error_message": str(result_or_error),
+            })
+            LOGGER.error("site=%s region=%s feed=delta state=checker_error error=%s",
+                         site.site_key, site.region, result_or_error)
+            continue
+        outcome = _check_delta(store, _group_notifiers(cfg, group_settings, site.app), cfg, site,
+                               result_or_error, checked_at, recipients)
+        counts["alerted"] += int(outcome["alerted"])
+        counts["delivery_errors"] += int(outcome["delivery_error"])
+
+    for site, result_or_error in results:
+        notifiers = _group_notifiers(cfg, group_settings, site.app)
+        if isinstance(result_or_error, Exception):
+            counts["checker_errors"] += 1
+            checker_errors.setdefault(site.region, []).append((site, result_or_error, "full"))
             _, latest, _ = schedule_times(site, checked_at)
             store.upsert_run({
                 "region": site.region, "site_key": site.site_key,
@@ -263,7 +401,8 @@ def run_checks(cfg: Config, *, now: datetime | None = None) -> dict[str, Any]:
                             incident_scheduled=scheduled, recovered_scheduled=latest,
                             latest_entry=evaluated[1].get("latest_entry") or {},
                             checked_at=checked_at, episode_key=episode_key,
-                            status_url=status_url, dry_run=cfg.dry_run)
+                            status_url=status_url, dry_run=cfg.dry_run,
+                            email_recipients=group_settings.get("enrichment" if site.app == "enrichment" else "commerce", {}).get("email_recipients", []))
                     except Exception as exc:
                         counts["delivery_errors"] += 1
                         sent = bool(getattr(exc, "delivered", False))
@@ -312,7 +451,8 @@ def run_checks(cfg: Config, *, now: datetime | None = None) -> dict[str, Any]:
                             incident_scheduled=scheduled, recovered_scheduled=scheduled,
                             latest_entry=entry, checked_at=checked_at,
                             episode_key=recovery_episode, status_url=status_url,
-                            dry_run=cfg.dry_run)
+                            dry_run=cfg.dry_run,
+                            email_recipients=group_settings.get("enrichment" if site.app == "enrichment" else "commerce", {}).get("email_recipients", []))
                         if recovery_sent or store.get_delivery(recovery_key):
                             run_record["alert_episode_key"] = None
                             run_record["recovered_by_scheduled_time"] = scheduled.isoformat()
@@ -332,17 +472,25 @@ def run_checks(cfg: Config, *, now: datetime | None = None) -> dict[str, Any]:
     # One checker_error notification per region and half-hour check bucket.
     bucket = checked_at.replace(minute=(checked_at.minute // 30) * 30, second=0, microsecond=0).isoformat()
     for region, errors in checker_errors.items():
-        key = _digest([region, "checker_error", bucket])
+      grouped_errors: dict[str, list[tuple[Any, Exception, str]]] = {}
+      for site_error in errors:
+          grouped_errors.setdefault("enrichment" if site_error[0].app == "enrichment" else "commerce", []).append(site_error)
+      for alert_group, group_errors in grouped_errors.items():
+        key = _digest([region, "checker_error", alert_group, bucket])
         body = "Status API checks failed after retries; these are checker errors, not indexing failures:\n"
-        body += "\n".join(f"{site.site_key}: {error}" for site, error in errors)
+        body += "\n".join(f"{site.site_key}{' (delta)' if feed == 'delta' else ''}: {error}"
+                           for site, error, feed in group_errors)
         try:
-            sent = _deliver(store, notifiers, key=key,
+            error_notifiers = _group_notifiers(cfg, group_settings, group_errors[0][0].app)
+            sent = _deliver(store, error_notifiers, key=key,
                             record={"kind": "checker_error", "region": region, "site_key": "", "scheduled_time": bucket},
-                            subject=f"Indexing alert: checker_error [{region}]", body=body,
+                            subject=f"Indexing alert: checker_error [{alert_group} · {region}]", body=body,
                             details={"region": region, "state": "checker_error", "scheduled_time": bucket})
             if sent:
                 counts["alerted"] += 1
-                for site, error in errors:
+                for site, error, feed in group_errors:
+                    if feed != "full":
+                        continue
                     _, latest, _ = schedule_times(site, checked_at)
                     store.upsert_run({
                         "region": site.region, "site_key": site.site_key,

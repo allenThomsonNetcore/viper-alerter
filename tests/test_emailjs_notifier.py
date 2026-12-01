@@ -30,7 +30,8 @@ def test_emailjs_sends_template_payload(monkeypatch):
     assert payload["accessToken"] == "private"
     assert payload["template_params"] == {
         "to_email": "alerts@example.com", "cc_emails": "ops@example.com, owner@example.com",
-        "bcc_emails": "audit@example.com", "subject": "Subject", "message": "Body", "state": "failed"}
+        "bcc_emails": "audit@example.com", "subject": "Subject", "message": "Body", "state": "failed",
+        "incident_state": "—", "recovered_by_scheduled_time": "—"}
 
 
 def test_emailjs_requires_configuration():

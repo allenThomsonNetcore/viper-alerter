@@ -6,6 +6,9 @@ import io
 import logging
 import secrets
 import csv
+import re
+import time
+import requests
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -16,10 +19,11 @@ from urllib.parse import urlsplit
 from flask import Flask, abort, flash, jsonify, redirect, render_template, request, session, url_for
 
 from checker.config import load_config
-from checker.csv_loader import (GoogleSheetLoader, LocalLoader, ObjectStorageLoader, Site,
-                                describe_cron, merge_site_configs, parse_sites)
+from checker.csv_loader import (SITE_FIELDS, GoogleSheetLoader, LocalLoader, ObjectStorageLoader, Site,
+                                describe_cron, merge_site_configs, parse_sites, site_config_record)
+from checker.notifiers import format_epoch_ms_ist
 from checker.service import run_checks
-from checker.status_client import StatusClient
+from checker.status_client import StatusClient, status_url
 from checker.supabase_store import SupabaseAPIError, SupabaseStore
 
 LOGGER = logging.getLogger("viper.web")
@@ -45,11 +49,14 @@ def _store() -> SupabaseStore:
 def protect_routes() -> Any:
     """Require a bearer token for cron and a session for dashboard routes."""
     cfg = load_config()
-    if request.path in {"/healthz", "/login", "/favicon.ico"} or request.path.startswith("/static/"):
+    if request.path in {"/healthz", "/login", "/favicon.ico", "/slack/commands"} or request.path.startswith("/static/"):
         return None
-    if request.path == "/internal/run-checks":
+    if request.path.startswith("/internal/run-checks"):
         token = request.headers.get("Authorization", "")
-        expected = f"Bearer {cfg.run_trigger_token}" if cfg.run_trigger_token else ""
+        group = request.path.rsplit("/", 1)[-1]
+        secret = (cfg.commerce_trigger_token if group == "commerce" else
+                  cfg.enrichment_trigger_token if group == "enrichment" else cfg.run_trigger_token)
+        expected = f"Bearer {secret}" if secret else ""
         if not expected or not hmac.compare_digest(token, expected):
             abort(401)
         if request.method != "POST":
@@ -126,34 +133,37 @@ def _live_sites(cfg, store: SupabaseStore | None = None) -> list[dict[str, Any]]
     sites = _configured_sites(cfg, store)
 
     client = StatusClient(cfg.request_timeout, retries=1)
-    def fetch(site):
-        url = f"https://{cfg.region_hosts[site.region]}/api/{site.site_key}/catalog/status"
+
+    def snapshot(site, feed: str) -> dict[str, Any]:
+        url = status_url(cfg.region_hosts[site.region], site.site_key, feed)
         try:
-            history = client.fetch(cfg.region_hosts[site.region], site.site_key)
-            latest = max(history, key=lambda entry: _timestamp_value(entry.get("timeStamp")), default=None)
-            raw_status = str((latest or {}).get("status", "")).upper()
-            code = (latest or {}).get("code")
-            if raw_status in {"INDEXING", "PROCESSING", "IN_PROGRESS", "ACCEPTED", "QUEUED"}:
-                state = "indexing"
-            elif raw_status == "REJECTED":
-                state = "rejected"
-            elif raw_status in {"INDEXED", "SUCCESS", "SUCCEEDED"} and code in (None, 200):
-                state = "success"
-            elif raw_status in {"FAILED", "ERROR", "ABORTED"} or (code is not None and code != 200 and raw_status):
-                state = "failure"
-            else:
-                state = "no_status"
-            return {
-                "site_key": site.site_key, "region": site.region, "version": site.version, "app": site.app,
-                "state": state, "api_status": (latest or {}).get("status", ""),
+            history = client.fetch(cfg.region_hosts[site.region], site.site_key, feed)
+        except Exception as exc:
+            return {"state": "no_status", "api_status": "", "code": None, "timestamp_ms": None,
+                    "status_url": url, "error": str(exc), "detail": "Could not fetch the status API"}
+        latest = max(history, key=lambda entry: _timestamp_value(entry.get("timeStamp")), default=None)
+        raw_status = str((latest or {}).get("status", "")).upper()
+        code = (latest or {}).get("code")
+        if raw_status in {"INDEXING", "PROCESSING", "IN_PROGRESS", "ACCEPTED", "QUEUED"}:
+            state = "indexing"
+        elif raw_status == "REJECTED":
+            state = "rejected"
+        elif raw_status in {"INDEXED", "SUCCESS", "SUCCEEDED"} and code in (None, 200):
+            state = "success"
+        elif raw_status in {"FAILED", "ERROR", "ABORTED"} or (code is not None and code != 200 and raw_status):
+            state = "failure"
+        else:
+            state = "no_status"
+        return {"state": state, "api_status": (latest or {}).get("status", ""),
                 "code": code, "timestamp_ms": (latest or {}).get("timeStamp"),
                 "status_url": url, "error": "",
-                "detail": "API returned an empty history" if not history else ("Latest entry has no status field" if not raw_status else ""),
-            }
-        except Exception as exc:
-            return {"site_key": site.site_key, "region": site.region, "version": site.version, "app": site.app,
-                    "state": "no_status", "api_status": "", "code": None, "timestamp_ms": None,
-                    "status_url": url, "error": str(exc), "detail": "Could not fetch the status API"}
+                "detail": "API returned an empty history" if not history else ("Latest entry has no status field" if not raw_status else "")}
+
+    def fetch(site):
+        row = {"site_key": site.site_key, "region": site.region, "version": site.version, "app": site.app,
+               **snapshot(site, "full")}
+        row["delta"] = snapshot(site, "delta") if site.delta else None
+        return row
 
     rows = []
     with ThreadPoolExecutor(max_workers=max(1, min(cfg.max_workers, 10))) as pool:
@@ -161,6 +171,21 @@ def _live_sites(cfg, store: SupabaseStore | None = None) -> list[dict[str, Any]]
         for future in as_completed(futures):
             rows.append(future.result())
     return sorted(rows, key=lambda row: (row["region"], row["site_key"]))
+
+
+DELTA_ATTENTION_STATES = {"failed", "rejected", "stuck", "unknown", "checker_error"}
+
+
+def _delta_row(cfg, site: Site, recorded: dict[str, Any] | None) -> dict[str, Any]:
+    """Return the stored delta observation for a site, or a not-checked placeholder."""
+    row = dict(recorded or {})
+    row.setdefault("state", "no_data")
+    row.setdefault("checked_at", "")
+    row.setdefault("latest_entry", None)
+    row.setdefault("alert_sent", False)
+    row.setdefault("error_message", None)
+    row.setdefault("status_url", status_url(cfg.region_hosts[site.region], site.site_key, "delta"))
+    return row
 
 
 def _timestamp_value(value: Any) -> float:
@@ -247,7 +272,7 @@ def handle_unavailable(error):
                            csrf_token=session.get("csrf_token", "")), 503
 
 
-def _start_checks() -> str:
+def _start_checks(group: str = "all", slack_response_url: str = "") -> str:
     """Start one checker cycle in the background so the HTTP request can return."""
     if not _run_lock.acquire(blocking=False):
         return "already_running"
@@ -255,13 +280,20 @@ def _start_checks() -> str:
 
     def _run() -> None:
         try:
-            summary = run_checks(cfg)
+            summary = run_checks(cfg, group=group)
+            if slack_response_url:
+                counts = summary.get("counts", {})
+                _send_slack_command_result(slack_response_url,
+                    f"Viper {group} check finished: {counts.get('sites', 0)} sites, "
+                    f"{counts.get('alerted', 0)} alerts, {counts.get('delivery_errors', 0)} delivery errors.")
             if summary["counts"].get("delivery_errors", 0):
                 LOGGER.error("checker run finished with delivery errors: %s", summary)
             else:
                 LOGGER.info("checker run finished: %s", summary)
         except Exception:
             LOGGER.exception("checker run failed")
+            if slack_response_url:
+                _send_slack_command_result(slack_response_url, "Viper check failed. See Render logs for details.")
         finally:
             _run_lock.release()
 
@@ -274,6 +306,16 @@ def _start_checks() -> str:
     return "started"
 
 
+def _send_slack_command_result(response_url: str, message: str) -> None:
+    try:
+        # in_channel: visible to everyone in the conversation where the command was
+        # typed (the channel, or the DM). Posted as a new message after the acknowledgement.
+        requests.post(response_url, json={"response_type": "in_channel", "replace_original": False,
+                                          "text": message}, timeout=10).raise_for_status()
+    except requests.RequestException:
+        LOGGER.exception("Could not post Slack check result")
+
+
 @app.post("/internal/run-checks")
 def trigger_checks():
     """Start one checker cycle when called by the external scheduler."""
@@ -281,6 +323,14 @@ def trigger_checks():
     if status == "already_running":
         return jsonify({"status": status}), 409
     return jsonify({"status": status}), 202
+
+
+@app.post("/internal/run-checks/<group>")
+def trigger_group_checks(group: str):
+    if group not in {"commerce", "enrichment"}:
+        abort(404)
+    status = _start_checks(group)
+    return jsonify({"status": status, "group": group}), (409 if status == "already_running" else 202)
 
 
 @app.post("/run-checks")
@@ -297,6 +347,168 @@ def run_checks_now():
     return redirect(url_for("dashboard"))
 
 
+@app.post("/notification-groups")
+def save_notification_groups():
+    submitted = request.form.get("csrf_token", "")
+    expected = session.get("csrf_token", "")
+    if not expected or not hmac.compare_digest(submitted, expected):
+        abort(400, description="The form expired. Refresh the dashboard and try again.")
+    store = _store()
+    for group in ("commerce", "enrichment"):
+        emails = list(dict.fromkeys(x.strip() for x in request.form.get(f"{group}_emails", "").replace(";", ",").split(",") if x.strip()))
+        slack_ids = list(dict.fromkeys(x.strip() for x in request.form.get(f"{group}_slack", "").replace(";", ",").split(",") if x.strip()))
+        channel_ids = list(dict.fromkeys(x.strip() for x in request.form.get(f"{group}_slack_channels", "").replace(";", ",").split(",") if x.strip()))
+        if any(not re.fullmatch(r"[^\s@,]+@[^\s@,]+\.[^\s@,]+", email) for email in emails):
+            flash(f"One or more {group} email addresses are invalid.", "error")
+            return redirect(url_for("dashboard"))
+        if any(not re.fullmatch(r"[A-Z0-9]+", slack_id) for slack_id in slack_ids):
+            flash(f"One or more {group} Slack user IDs are invalid.", "error")
+            return redirect(url_for("dashboard"))
+        if any(not re.fullmatch(r"[CG][A-Z0-9]+", channel_id) for channel_id in channel_ids):
+            flash(f"One or more {group} Slack channel IDs are invalid (use the channel ID, e.g. C0123ABCD, not its name).", "error")
+            return redirect(url_for("dashboard"))
+        store.upsert_notification_group({"group_key": group, "email_recipients": emails,
+                                         "slack_recipients": slack_ids, "slack_channels": channel_ids,
+                                         "updated_at": datetime.now(timezone.utc).isoformat()})
+    flash("Notification recipients saved for Commerce and Enrichment.", "success")
+    return redirect(url_for("dashboard"))
+
+
+SLASH_USAGE = ("Usage: `/viper-check [shopify|enrichment]` to run checks, or "
+               "`/viper-check status <site key or part of it> [full|delta]` for the latest status.")
+STATUS_MATCH_LIMIT = 5
+
+
+def _valid_slack_response_url(response_url: str) -> bool:
+    """Accept only Slack's own slash-command response URLs."""
+    parsed = urlsplit(response_url)
+    return (parsed.scheme == "https" and parsed.hostname in {"hooks.slack.com", "hooks.slack-gov.com"}
+            and parsed.path.startswith("/commands/"))
+
+
+def _parse_status_command(text: str) -> tuple[str, str] | str:
+    """Parse `status <site-key-part> [full|delta]`; return (query, feed) or a usage message."""
+    parts = text.split()[1:]
+    feed = "full"
+    if len(parts) == 2 and parts[1].lower() in {"full", "delta"}:
+        feed = parts.pop().lower()
+    if len(parts) != 1:
+        return "Usage: `/viper-check status <site key or part of it> [full|delta]` (default: full)"
+    return parts[0], feed
+
+
+def _match_sites(sites: list[Site], query: str) -> list[Site]:
+    """Find configured sites by exact or case-insensitive partial site key."""
+    needle = query.lower()
+    exact = [site for site in sites if site.site_key.lower() == needle]
+    return exact or [site for site in sites if needle in site.site_key.lower()]
+
+
+def _status_command_text(cfg, sites: list[Site], query: str, feed: str) -> str:
+    """Build the Slack reply for a status lookup."""
+    matches = _match_sites(sites, query)
+    if not matches:
+        return f"No configured site key matches `{query}`."
+    if len(matches) > STATUS_MATCH_LIMIT:
+        listed = "\n".join(f"• `{site.site_key}` ({site.region})" for site in matches[:10])
+        more = f"\n…and {len(matches) - 10} more" if len(matches) > 10 else ""
+        return (f"{len(matches)} site keys match `{query}`. Be more specific:\n{listed}{more}")
+    client = StatusClient(cfg.request_timeout, retries=1)
+    blocks = []
+    for site in matches:
+        host = cfg.region_hosts[site.region]
+        url = status_url(host, site.site_key, feed)
+        schedule = (f"{describe_cron(site.delta_cron)} · max {site.delta_max_duration_minutes} min"
+                    if feed == "delta" and site.delta else
+                    "delta not enabled in Viper for this site" if feed == "delta" else
+                    f"{describe_cron(site.cron)} · max {site.max_duration_minutes} min")
+        header = f"*{site.site_key}* · {site.region} · {site.app} · {feed} feed\nSchedule: {schedule}"
+        try:
+            history = client.fetch(host, site.site_key, feed)
+        except Exception as exc:
+            blocks.append(f"{header}\n:warning: Could not fetch the status API: {exc}\n<{url}|Open status API>")
+            continue
+        latest = max(history, key=lambda entry: _timestamp_value(entry.get("timeStamp")), default=None)
+        if latest is None:
+            blocks.append(f"{header}\nNo {feed} entries returned by the API.\n<{url}|Open status API>")
+            continue
+        code = latest.get("code")
+        lines = [header,
+                 f"Status: *{latest.get('status', 'unknown')}*{f' · {code}' if code is not None else ''}",
+                 f"API timestamp: {format_epoch_ms_ist(latest.get('timeStamp'))}"]
+        if latest.get("productCount") is not None:
+            lines.append(f"Products: {latest['productCount']}")
+        if latest.get("message"):
+            lines.append(f"Message: {latest['message']}")
+        lines.append(f"<{url}|Open status API>")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def _answer_status_command(cfg, query: str, feed: str, response_url: str) -> None:
+    """Look up the latest status in the background and post it to Slack."""
+    try:
+        try:
+            store = _store()
+        except Exception:
+            store = None
+        try:
+            sites = _configured_sites(cfg, store)
+        except SupabaseAPIError:
+            sites = _configured_sites(cfg, None)
+        message = _status_command_text(cfg, sites, query, feed)
+    except Exception:
+        LOGGER.exception("status command failed")
+        message = "Viper could not look up that status. See Render logs for details."
+    _send_slack_command_result(response_url, message)
+
+
+@app.post("/slack/commands")
+def slack_command():
+    cfg = load_config()
+    raw_body = request.get_data(cache=True)
+    timestamp = request.headers.get("X-Slack-Request-Timestamp", "")
+    signature = request.headers.get("X-Slack-Signature", "")
+    try:
+        valid_time = abs(time.time() - int(timestamp)) <= 300
+    except (ValueError, TypeError):
+        valid_time = False
+    base = b"v0:" + timestamp.encode("ascii", errors="ignore") + b":" + raw_body
+    expected = "v0=" + hmac.new(cfg.slack_signing_secret.encode(), base, "sha256").hexdigest()
+    if not cfg.slack_signing_secret or not valid_time or not hmac.compare_digest(expected, signature):
+        abort(401)
+    if request.form.get("command") != "/viper-check":
+        abort(400)
+    # Any member of the workspace may use the command; the request signature above
+    # proves it came from Slack. Usage errors are ephemeral (only the typer sees
+    # them); acknowledgements and results are posted to the conversation.
+    text = request.form.get("text", "").strip()
+    if text.lower().split()[:1] == ["status"]:
+        parsed_status = _parse_status_command(text)
+        if isinstance(parsed_status, str):
+            return jsonify({"response_type": "ephemeral", "text": parsed_status})
+        query, feed = parsed_status
+        response_url = request.form.get("response_url", "")
+        if not _valid_slack_response_url(response_url):
+            abort(400)
+        worker = threading.Thread(target=_answer_status_command, args=(cfg, query, feed, response_url),
+                                  name="viper-status-command", daemon=True)
+        worker.start()
+        return jsonify({"response_type": "in_channel",
+                        "text": f"Looking up the latest {feed} status for `{query}`…"})
+    category = text.lower()
+    group = {"shopify": "commerce", "commerce": "commerce", "bigcommerce": "commerce",
+             "enrichment": "enrichment", "": "all"}.get(category)
+    if group is None:
+        return jsonify({"response_type": "ephemeral", "text": SLASH_USAGE})
+    response_url = request.form.get("response_url", "")
+    if not _valid_slack_response_url(response_url):
+        abort(400)
+    status = _start_checks(group, response_url)
+    reply = "A check is already running." if status == "already_running" else f"Viper {group} check started; results will appear on the dashboard."
+    return jsonify({"response_type": "in_channel", "text": reply})
+
+
 @app.get("/")
 def dashboard():
     """Render current site status table from Supabase."""
@@ -304,12 +516,18 @@ def dashboard():
     store = _store()
     recorded = {(row.get("region", ""), row.get("site_key", "")): row
                 for row in _latest_by_site(store.latest_runs())}
+    delta_recorded = ({(row.get("region", ""), row.get("site_key", "")): row for row in store.delta_runs()}
+                      if hasattr(store, "delta_runs") else {})
     rows = []
     for site in _configured_sites(cfg, store):
         key = (site.region, site.site_key)
         row = dict(recorded.get(key, {}))
         row.update({"site_key": site.site_key, "region": site.region, "version": site.version,
-                    "app": site.app, "cron": site.cron, "cron_description": describe_cron(site.cron)})
+                    "app": site.app, "cron": site.cron, "cron_description": describe_cron(site.cron),
+                    "delta": site.delta, "delta_cron": site.delta_cron,
+                    "delta_max_duration_minutes": site.delta_max_duration_minutes,
+                    "delta_cron_description": describe_cron(site.delta_cron) if site.delta else "",
+                    "delta_run": _delta_row(cfg, site, delta_recorded.get(key)) if site.delta else None})
         row.setdefault("state", "no_data")
         row.setdefault("scheduled_time", "")
         row.setdefault("checked_at", "")
@@ -320,7 +538,10 @@ def dashboard():
     counts: dict[str, int] = {}
     for row in rows:
         counts[row.get("state", "unknown")] = counts.get(row.get("state", "unknown"), 0) + 1
-    return render_template("index.html", rows=rows, counts=counts,
+    counts["delta_attention"] = sum(1 for row in rows if row["delta_run"]
+                                    and row["delta_run"]["state"] in DELTA_ATTENTION_STATES)
+    group_settings = {row["group_key"]: row for row in store.notification_groups()} if hasattr(store, "notification_groups") else {}
+    return render_template("index.html", rows=rows, counts=counts, group_settings=group_settings,
                            csrf_token=_csrf_token(), region_options=sorted(cfg.region_hosts.items()),
                            last_checked=max((r.get("checked_at", "") for r in rows), default=""))
 
@@ -333,11 +554,10 @@ def add_site():
     if not expected_csrf or not hmac.compare_digest(submitted_csrf, expected_csrf):
         abort(400, description="The form expired. Refresh the dashboard and try again.")
 
-    fields = ["site_key", "region", "cron", "max_duration_minutes", "version", "app"]
     output = io.StringIO()
-    writer = csv.DictWriter(output, fieldnames=fields)
+    writer = csv.DictWriter(output, fieldnames=SITE_FIELDS)
     writer.writeheader()
-    writer.writerow({field: request.form.get(field, "").strip() for field in fields})
+    writer.writerow({field: request.form.get(field, "").strip() for field in SITE_FIELDS})
     cfg = load_config()
     sites, errors = parse_sites(output.getvalue(), cfg.region_hosts)
     if errors or not sites:
@@ -351,11 +571,7 @@ def add_site():
         flash(f"{site.site_key} is already configured for region {site.region}.", "error")
         return redirect(url_for("dashboard"))
     try:
-        store.upsert_site_config({
-            "site_key": site.site_key, "region": site.region, "cron": site.cron,
-            "max_duration_minutes": site.max_duration_minutes,
-            "version": site.version, "app": site.app, "is_enabled": True,
-        })
+        store.upsert_site_config(site_config_record(site, is_enabled=True))
     except SupabaseAPIError as exc:
         if exc.status_code == 409:
             flash(f"{site.site_key} is already configured for region {site.region}.", "error")
@@ -382,11 +598,7 @@ def delete_site(region: str, site_key: str):
         flash(f"{site_key} is not currently being monitored in {region}.", "error")
         return redirect(url_for("dashboard"))
     try:
-        store.upsert_site_config({
-            "site_key": site.site_key, "region": site.region, "cron": site.cron,
-            "max_duration_minutes": site.max_duration_minutes,
-            "version": site.version, "app": site.app, "is_enabled": False,
-        })
+        store.upsert_site_config(site_config_record(site, is_enabled=False))
     except SupabaseAPIError as exc:
         flash(f"Could not remove site: {exc.user_message}", "error")
         return redirect(url_for("dashboard"))
@@ -428,8 +640,16 @@ def site_detail(site_key: str):
         for row in history:
             row["cron"] = configured_site.cron
             row["cron_description"] = describe_cron(configured_site.cron)
+    delta_run = None
+    if configured_site and configured_site.delta:
+        recorded = (store.get_delta_run(configured_site.region, site_key)
+                    if hasattr(store, "get_delta_run") else None)
+        delta_run = _delta_row(cfg, configured_site, recorded)
+        delta_run.update({"delta_cron": configured_site.delta_cron,
+                          "delta_cron_description": describe_cron(configured_site.delta_cron),
+                          "delta_max_duration_minutes": configured_site.delta_max_duration_minutes})
     return render_template("site.html", site_key=site_key, region=region or history[0].get("region"),
-                           rows=history, csrf_token=_csrf_token())
+                           rows=history, delta_run=delta_run, csrf_token=_csrf_token())
 
 
 @app.get("/api/sites")

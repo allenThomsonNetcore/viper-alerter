@@ -88,6 +88,14 @@ class SupabaseStore:
             f"{self.base_url}/site_configs", params={"on_conflict": "region,site_key"},
             json=record, headers=headers, timeout=self.timeout))
 
+    def notification_groups(self) -> list[dict[str, Any]]:
+        return self._request("GET", "notification_groups", params={"select": "*"}) or []
+
+    def upsert_notification_group(self, record: dict[str, Any]) -> None:
+        headers = {**self.headers, "Prefer": "resolution=merge-duplicates,return=minimal"}
+        self._check(requests.post(f"{self.base_url}/notification_groups", params={"on_conflict": "group_key"},
+                                  json=record, headers=headers, timeout=self.timeout))
+
     def deliveries_for_run(self, region: str, site_key: str, scheduled_time: str) -> list[dict[str, Any]]:
         """Read alert history for one scheduled site run."""
         return self._request("GET", "alert_deliveries", params={
@@ -108,11 +116,29 @@ class SupabaseStore:
             params["region"] = f"eq.{region}"
         return self._request("GET", "site_runs", params=params) or []
 
+    def get_delta_run(self, region: str, site_key: str) -> dict[str, Any] | None:
+        """Read the latest delta-indexing observation for one site."""
+        rows = self._request("GET", "delta_runs", params={
+            "select": "*", "region": f"eq.{region}", "site_key": f"eq.{site_key}", "limit": "1"})
+        return rows[0] if rows else None
+
+    def upsert_delta_run(self, record: dict[str, Any]) -> None:
+        """Insert or replace the latest delta-indexing observation for one site."""
+        headers = {**self.headers, "Prefer": "resolution=merge-duplicates,return=minimal"}
+        self._check(requests.post(f"{self.base_url}/delta_runs", params={"on_conflict": "region,site_key"},
+                                  json=record, headers=headers, timeout=self.timeout))
+
+    def delta_runs(self) -> list[dict[str, Any]]:
+        """Read the latest delta-indexing observation for every site."""
+        return self._request("GET", "delta_runs", params={"select": "*"}) or []
+
     def prune(self, cutoff_iso: str) -> None:
         """Delete status and alert records older than the retention cutoff."""
         self._check(requests.delete(f"{self.base_url}/site_runs", params={"checked_at": f"lt.{cutoff_iso}"},
                                     headers=self.headers, timeout=self.timeout))
         self._check(requests.delete(f"{self.base_url}/alert_deliveries", params={"sent_at": f"lt.{cutoff_iso}"},
+                                    headers=self.headers, timeout=self.timeout))
+        self._check(requests.delete(f"{self.base_url}/delta_runs", params={"checked_at": f"lt.{cutoff_iso}"},
                                     headers=self.headers, timeout=self.timeout))
 
     @staticmethod

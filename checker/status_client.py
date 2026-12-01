@@ -9,6 +9,14 @@ from typing import Any
 import requests
 
 
+FEED_PATHS = {"full": "catalog/status", "delta": "catalog/delta/status"}
+
+
+def status_url(host: str, site_key: str, feed: str = "full") -> str:
+    """Return the platform status API URL for a full or delta feed."""
+    return f"https://{host}/api/{site_key}/{FEED_PATHS[feed]}"
+
+
 class StatusClient:
     """Fetch status history with bounded host concurrency and retries."""
     def __init__(self, timeout: float = 15, retries: int = 3) -> None:
@@ -17,9 +25,9 @@ class StatusClient:
         self._semaphores: dict[str, BoundedSemaphore] = defaultdict(lambda: BoundedSemaphore(3))
         self._lock = Lock()
 
-    def fetch(self, host: str, site_key: str) -> list[dict[str, Any]]:
-        """Fetch a site's JSON history, raising after bounded retries."""
-        url = f"https://{host}/api/{site_key}/catalog/status"
+    def fetch(self, host: str, site_key: str, feed: str = "full") -> list[dict[str, Any]]:
+        """Fetch a site's full or delta JSON history, raising after bounded retries."""
+        url = status_url(host, site_key, feed)
         with self._lock:
             semaphore = self._semaphores[host]
         error: Exception | None = None

@@ -35,6 +35,8 @@ class Config:
     slack_webhook_url: str = ""
     slack_bot_token: str = ""
     slack_recipient_ids: list[str] = field(default_factory=list)
+    slack_channel_ids: list[str] = field(default_factory=list)
+    slack_signing_secret: str = ""
     alert_channel: str = "email"
     smtp_host: str = ""
     smtp_port: int = 587
@@ -52,6 +54,8 @@ class Config:
     supabase_url: str = ""
     supabase_service_role_key: str = ""
     run_trigger_token: str = ""
+    commerce_trigger_token: str = ""
+    enrichment_trigger_token: str = ""
     dashboard_user: str = ""
     dashboard_password: str = ""
     flask_secret_key: str = ""
@@ -85,6 +89,8 @@ def load_config() -> Config:
     cfg.slack_webhook_url = os.getenv("SLACK_WEBHOOK_URL", "")
     cfg.slack_bot_token = os.getenv("SLACK_BOT_TOKEN", "")
     cfg.slack_recipient_ids = [x.strip() for x in os.getenv("SLACK_RECIPIENT_IDS", "").split(",") if x.strip()]
+    cfg.slack_channel_ids = [x.strip() for x in os.getenv("SLACK_CHANNEL_IDS", "").split(",") if x.strip()]
+    cfg.slack_signing_secret = os.getenv("SLACK_SIGNING_SECRET", "")
     cfg.alert_channel = os.getenv("ALERT_CHANNEL", "email").strip().lower()
     if cfg.alert_channel not in {"email", "slack", "both"}:
         raise ValueError("ALERT_CHANNEL must be one of: email, slack, both")
@@ -104,6 +110,8 @@ def load_config() -> Config:
     cfg.supabase_url = os.getenv("SUPABASE_URL", "").rstrip("/")
     cfg.supabase_service_role_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
     cfg.run_trigger_token = os.getenv("RUN_TRIGGER_TOKEN", "")
+    cfg.commerce_trigger_token = os.getenv("COMMERCE_TRIGGER_TOKEN", "")
+    cfg.enrichment_trigger_token = os.getenv("ENRICHMENT_TRIGGER_TOKEN", "")
     cfg.dashboard_user = os.getenv("DASHBOARD_USER", "")
     cfg.dashboard_password = os.getenv("DASHBOARD_PASSWORD", "")
     cfg.flask_secret_key = os.getenv("FLASK_SECRET_KEY", "")

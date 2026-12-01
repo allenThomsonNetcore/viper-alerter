@@ -26,7 +26,7 @@
         <label class="search-box"><span class="sr-only">Search sites</span><span aria-hidden="true">⌕</span><input id="site-search" type="search" placeholder="Search site or region…" autocomplete="off"></label>
         <label class="status-select-label">Status
           <select id="status-filter" class="status-select">
-            <option value="all">All statuses</option><option value="indexing">Indexing</option><option value="rejected">Rejected</option><option value="success">Success</option><option value="failure">Failure</option>
+            <option value="all">All statuses</option><option value="indexing">Indexing</option><option value="rejected">Rejected</option><option value="success">Success</option><option value="failure">Failure</option><option value="delta-attention">Delta needs attention</option>
           </select>
         </label>
       </div>
@@ -34,15 +34,16 @@
     {% if rows %}
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Site key</th><th>Region</th><th>Version / app</th><th>Current status</th><th>API timestamp</th><th></th></tr></thead>
+        <thead><tr><th>Site key</th><th>Region</th><th>Version / app</th><th>Current status</th><th>API timestamp</th><th>Delta status</th><th></th></tr></thead>
         <tbody>
         {% for row in rows %}
-          <tr class="live-row" data-state="{{ row.state }}" data-search="{{ (row.site_key ~ ' ' ~ row.region ~ ' ' ~ row.version ~ ' ' ~ row.app)|lower }}">
+          <tr class="live-row" data-state="{{ row.state }}" data-delta-state="{{ row.delta.state if row.delta else '' }}" data-search="{{ (row.site_key ~ ' ' ~ row.region ~ ' ' ~ row.version ~ ' ' ~ row.app)|lower }}">
             <td data-label="Site key"><strong class="break-word">{{ row.site_key }}</strong></td>
             <td data-label="Region">{{ row.region }}</td>
             <td data-label="Version / app"><span class="tag">{{ row.version }}</span> <span class="tag tag-soft">{{ row.app }}</span></td>
             <td data-label="Current status"><span class="state-pill live-state-{{ row.state }}"><span class="state-dot"></span>{{ row.api_status or ('Unavailable' if row.error else 'No status') }}{% if row.code is not none %} · {{ row.code }}{% endif %}</span>{% if row.detail %}<span class="cell-sub" title="{{ row.error }}">{{ row.detail }}</span>{% endif %}</td>
             <td data-label="API timestamp">{% if row.timestamp_ms is not none %}<time class="ist-api-time" data-ms="{{ row.timestamp_ms }}">{{ row.timestamp_ms }}</time>{% else %}<span class="muted">—</span>{% endif %}</td>
+            <td data-label="Delta status">{% if row.delta %}{% set d = row.delta %}<span class="state-pill live-state-{{ d.state }}" title="{{ d.error }}"><span class="state-dot"></span>{{ d.api_status or ('Unavailable' if d.error else 'No status') }}{% if d.code is not none %} · {{ d.code }}{% endif %}</span>{% if d.timestamp_ms is not none %}<span class="cell-sub"><time class="ist-api-time" data-ms="{{ d.timestamp_ms }}">{{ d.timestamp_ms }}</time></span>{% elif d.detail %}<span class="cell-sub">{{ d.detail }}</span>{% endif %}<a class="icon-link cell-sub" href="{{ d.status_url }}" target="_blank" rel="noopener">Delta API ↗</a>{% else %}<span class="muted">Off</span>{% endif %}</td>
             <td data-label="Status API"><a class="icon-link" href="{{ row.status_url }}" target="_blank" rel="noopener">Open API <span aria-hidden="true">↗</span></a></td>
           </tr>
         {% endfor %}
@@ -51,7 +52,7 @@
     </div>
     <div class="mobile-live-list">
       {% for row in rows %}
-      <details class="mobile-live-card live-row" data-state="{{ row.state }}" data-search="{{ (row.site_key ~ ' ' ~ row.region ~ ' ' ~ row.version ~ ' ' ~ row.app)|lower }}">
+      <details class="mobile-live-card live-row" data-state="{{ row.state }}" data-delta-state="{{ row.delta.state if row.delta else '' }}" data-search="{{ (row.site_key ~ ' ' ~ row.region ~ ' ' ~ row.version ~ ' ' ~ row.app)|lower }}">
         <summary>
           <span class="mobile-live-summary"><strong>{{ row.site_key }}</strong><span>{{ row.region }} · {{ row.version }} · {{ row.app }}</span></span>
           <span class="state-pill live-state-{{ row.state }}"><span class="state-dot"></span>{{ row.api_status or ('Unavailable' if row.error else 'No status') }}{% if row.code is not none %} · {{ row.code }}{% endif %}</span>
@@ -61,6 +62,7 @@
           <div><span>Current status</span><strong>{{ row.api_status or ('Unavailable' if row.error else 'No status') }}{% if row.code is not none %} · {{ row.code }}{% endif %}</strong>{% if row.detail %}<small title="{{ row.error }}">{{ row.detail }}</small>{% endif %}</div>
           <div><span>API timestamp</span><strong>{% if row.timestamp_ms is not none %}<time class="ist-api-time" data-ms="{{ row.timestamp_ms }}">{{ row.timestamp_ms }}</time>{% else %}—{% endif %}</strong></div>
           <div><span>Version / app</span><strong>{{ row.version }} · {{ row.app }}</strong></div>
+          <div><span>Delta status</span><strong>{% if row.delta %}{% set d = row.delta %}<span class="state-pill live-state-{{ d.state }}" title="{{ d.error }}"><span class="state-dot"></span>{{ d.api_status or ('Unavailable' if d.error else 'No status') }}{% if d.code is not none %} · {{ d.code }}{% endif %}</span>{% if d.timestamp_ms is not none %}<span class="cell-sub"><time class="ist-api-time" data-ms="{{ d.timestamp_ms }}">{{ d.timestamp_ms }}</time></span>{% elif d.detail %}<span class="cell-sub">{{ d.detail }}</span>{% endif %}<a class="icon-link cell-sub" href="{{ d.status_url }}" target="_blank" rel="noopener">Delta API ↗</a>{% else %}<span class="muted">Off</span>{% endif %}</strong></div>
           <div class="mobile-live-links"><a href="{{ row.status_url }}" target="_blank" rel="noopener">Open status API ↗</a></div>
         </div>
       </details>
@@ -81,7 +83,9 @@
       const query = search.value.trim().toLowerCase();
       let shown = 0;
       rows.forEach(row => {
-        const visible = row.dataset.search.includes(query) && (filter.value === 'all' || row.dataset.state === filter.value);
+        const deltaAttention = ['failure', 'rejected'].includes(row.dataset.deltaState);
+        const statusMatch = filter.value === 'all' || (filter.value === 'delta-attention' ? deltaAttention : row.dataset.state === filter.value);
+        const visible = row.dataset.search.includes(query) && statusMatch;
         row.hidden = !visible;
         if (visible) shown += 1;
       });

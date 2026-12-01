@@ -46,6 +46,8 @@ def test_dashboard_renders_mobile_table(monkeypatch):
                      "state": "ok", "scheduled_time": "2026-11-19T09:00:00+00:00",
                      "checked_at": "2026-11-19T09:30:00+00:00", "latest_entry": {"status": "INDEXED", "code": 200},
                      "alert_sent": False, "status_url": "https://feed-apac.unbxd.io/api/test-site/catalog/status"}]
+        def notification_groups(self):
+            return []
 
     monkeypatch.setattr(web, "load_config", lambda: Config(dashboard_user="operator", dashboard_password="secret", flask_secret_key="test-key"))
     monkeypatch.setattr(web, "_store", Store)
@@ -67,7 +69,8 @@ def test_live_status_page_shows_localized_feed_timestamp_and_filter(monkeypatch)
     """Live page renders API status, status selector and open endpoint."""
     from checker import web
     monkeypatch.setattr(web, "load_config", lambda: Config(dashboard_user="operator", dashboard_password="secret", flask_secret_key="test-key"))
-    monkeypatch.setattr(web, "_live_sites", lambda cfg: [{
+    monkeypatch.setattr(web, "_store", lambda: object())
+    monkeypatch.setattr(web, "_live_sites", lambda cfg, store=None: [{
         "site_key": "test-site", "region": "us", "version": "v2", "app": "shopify",
         "state": "indexing", "api_status": "INDEXING", "code": 200,
         "timestamp_ms": 1795110000000, "status_url": "https://feed.unbxd.io/api/test-site/catalog/status", "error": "",
@@ -114,7 +117,7 @@ def test_dashboard_check_now_runs_checker(monkeypatch):
 
     calls = []
     monkeypatch.setattr(web, "load_config", lambda: Config(dashboard_user="operator", dashboard_password="secret", flask_secret_key="test-key"))
-    monkeypatch.setattr(web, "run_checks", lambda cfg: calls.append(cfg) or {"counts": {}})
+    monkeypatch.setattr(web, "run_checks", lambda cfg, **kwargs: calls.append((cfg, kwargs)) or {"counts": {}})
     monkeypatch.setattr(web, "_store", lambda: type("Store", (), {"latest_runs": lambda self: []})())
     monkeypatch.setattr(web, "_configured_sites", lambda cfg, store=None: [])
     web.app.secret_key = "test-key"
@@ -143,3 +146,36 @@ def test_run_endpoint_rejects_bad_token(monkeypatch):
     monkeypatch.setattr(web, "load_config", lambda: Config(run_trigger_token="expected"))
     response = web.app.test_client().post("/internal/run-checks", headers={"Authorization": "Bearer wrong"})
     assert response.status_code == 401
+
+
+def test_dashboard_shows_delta_status_for_delta_sites(monkeypatch):
+    """Delta-enabled sites show their stored delta state; other sites show Off."""
+    from checker import web
+
+    class Store:
+        def latest_runs(self):
+            return []
+        def notification_groups(self):
+            return []
+        def delta_runs(self):
+            return [{"region": "anz-gcp", "site_key": "delta-site", "state": "failed",
+                     "checked_at": "2026-12-01T05:00:00+00:00", "alert_sent": True,
+                     "latest_entry": {"status": "FAILED", "code": 400, "timeStamp": 1795996945000},
+                     "status_url": "https://feed-g-anz.unbxd.io/api/delta-site/catalog/delta/status"}]
+
+    monkeypatch.setattr(web, "load_config", lambda: Config(dashboard_user="operator", dashboard_password="secret", flask_secret_key="test-key"))
+    monkeypatch.setattr(web, "_store", Store)
+    monkeypatch.setattr(web, "_configured_sites", lambda cfg, store=None: [
+        Site("delta-site", "anz-gcp", "0 * * * *", 60, "v1", "shopify", True),
+        Site("full-only", "us", "0 * * * *", 60, "v1", "shopify")])
+    web.app.secret_key = "test-key"
+    client = web.app.test_client()
+    with client.session_transaction() as state:
+        state["viper_authenticated"] = True
+        state["csrf_token"] = "csrf"
+    response = client.get("/")
+    assert response.status_code == 200
+    assert b"/api/delta-site/catalog/delta/status" in response.data
+    assert b"state-failed" in response.data
+    assert b"plus 1 delta" in response.data
+    assert b'name="delta"' in response.data

@@ -79,13 +79,14 @@ class SlackWebhookNotifier:
 
 
 class SlackWebAPINotifier:
-    """Open a DM with each configured Slack user and post via chat.postMessage."""
+    """Post alerts as DMs to Slack users and/or directly to Slack channels via chat.postMessage."""
 
     API_BASE = "https://slack.com/api"
 
-    def __init__(self, bot_token: str, recipient_ids: list[str]) -> None:
+    def __init__(self, bot_token: str, recipient_ids: list[str], channel_ids: list[str] | None = None) -> None:
         self.bot_token = bot_token
         self.recipient_ids = list(dict.fromkeys(recipient_ids))
+        self.channel_ids = list(dict.fromkeys(channel_ids or []))
 
     def _post(self, method: str, payload: dict[str, str]) -> dict[str, Any]:
         try:
@@ -110,10 +111,16 @@ class SlackWebAPINotifier:
     def send(self, subject: str, body: str, details: dict[str, Any] | None = None) -> None:
         if not self.bot_token:
             raise RuntimeError("Slack bot token is not configured")
-        if not self.recipient_ids:
-            raise RuntimeError("No Slack recipient IDs are configured")
+        if not self.recipient_ids and not self.channel_ids:
+            raise RuntimeError("No Slack recipient or channel IDs are configured")
         message = f"*{subject}*\n{body}"
         failures = []
+        for channel_id in self.channel_ids:
+            try:
+                self._post("chat.postMessage", {"channel": channel_id, "text": message})
+            except RuntimeError as exc:
+                hint = " (invite the Viper bot to this channel)" if "not_in_channel" in str(exc) else ""
+                failures.append(f"channel {channel_id}: {exc}{hint}")
         for user_id in self.recipient_ids:
             try:
                 opened = self._post("conversations.open", {"users": user_id})
@@ -124,7 +131,7 @@ class SlackWebAPINotifier:
             except RuntimeError as exc:
                 failures.append(f"{user_id}: {exc}")
         if failures:
-            raise RuntimeError("Slack DM delivery failed: " + "; ".join(failures))
+            raise RuntimeError("Slack delivery failed: " + "; ".join(failures))
 
 
 def alert_text(site: Any, result: dict[str, Any], host: str,
@@ -147,4 +154,29 @@ def alert_text(site: Any, result: dict[str, Any], host: str,
             f"code={entry.get('code', 'none')}, API timestamp (IST): {entry_timestamp_text}, "
             f"message={entry.get('message', 'none')}\n"
             f"Status URL: https://{host}/api/{site.site_key}/catalog/status\nSuggested next check: {suggestions.get(state, 'Review the run status.')}")
+    return subject, body
+
+
+def delta_alert_text(site: Any, result: dict[str, Any], status_url: str,
+                     checked_at: datetime | None = None) -> tuple[str, str]:
+    """Format a delta-indexing alert subject and plain-text body."""
+    state = result["state"]
+    entry = result.get("latest_entry") or {}
+    checked_text = format_ist(checked_at) if checked_at else "not provided"
+    suggestions = {"missing": "No delta upload finished after the expected delta run; check the delta pipeline.",
+                   "stuck": "Check the delta indexing job and its worker logs.",
+                   "failed": "Inspect the delta failure message and indexing logs.",
+                   "rejected": "Check delta feed validation and rejection details.",
+                   "unknown": "Review the raw delta status and code with the platform team."}
+    subject = f"Delta indexing alert: {state} - {site.site_key} [{site.region}]"
+    body = (f"Region: {site.region}\nSite: {site.site_key}\nVersion: {site.version}\nApp: {site.app}\n"
+            f"Feed: delta\nDelta schedule: {site.delta_cron} (UTC), max {site.delta_max_duration_minutes} minutes\n"
+            + (f"Expected delta run (IST): {format_ist(result['scheduled_time'])}\n" if result.get("scheduled_time") else "")
+            + f"Checked at (IST): {checked_text}\nState: {state}\n"
+            + (f"How long overdue: {result.get('overdue_minutes', 0)} minutes\n" if state in {"stuck", "missing"} else "")
+            + f"Latest delta entry: status={entry.get('status', 'none')}, code={entry.get('code', 'none')}, "
+            f"upload ID={entry.get('uploadId', 'none')}, "
+            f"API timestamp (IST): {format_epoch_ms_ist(entry.get('timeStamp'))}, "
+            f"message={entry.get('message', 'none')}\n"
+            f"Status URL: {status_url}\nSuggested next check: {suggestions.get(state, 'Review the delta status.')}")
     return subject, body

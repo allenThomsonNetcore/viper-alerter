@@ -15,6 +15,18 @@ REJECTED = {"REJECTED"}
 IN_PROGRESS = {"INDEXING", "PROCESSING", "IN_PROGRESS", "ACCEPTED", "QUEUED"}
 
 
+def classify_entry(entry: dict[str, Any]) -> str:
+    """Classify one status API history entry."""
+    status = str(entry.get("status", "UNKNOWN")).upper()
+    code = entry.get("code")
+    if status in REJECTED: return "rejected"
+    if status in FAILURE: return "failed"
+    if status in IN_PROGRESS: return "in_progress"
+    if status not in SUCCESS and code is not None and code != 200: return "failed"
+    if status in SUCCESS and code == 200: return "ok"
+    return "unknown"
+
+
 def schedule_times(site: Site, now: datetime) -> tuple[datetime, datetime, datetime]:
     """Return previous and latest schedule times and next schedule after latest."""
     now = now.astimezone(UTC)
@@ -46,15 +58,7 @@ def evaluate(site: Site, history: list[dict[str, Any]], now: datetime, scheduled
         if belongs:
             candidates.append((ts, entry))
     candidates.sort(key=lambda pair: pair[0], reverse=True)
-    def classify(entry: dict[str, Any]) -> str:
-        status = str(entry.get("status", "UNKNOWN")).upper()
-        code = entry.get("code")
-        if status in REJECTED: return "rejected"
-        if status in FAILURE: return "failed"
-        if status in IN_PROGRESS: return "in_progress"
-        if status not in SUCCESS and code is not None and code != 200: return "failed"
-        if status in SUCCESS and code == 200: return "ok"
-        return "unknown"
+    classify = classify_entry
     classes = [(classify(entry), entry) for _, entry in candidates]
     # History is sorted newest-first. The newest known entry is the current
     # state for this scheduled run; an older success must not mask a later fail.
@@ -71,3 +75,46 @@ def evaluate(site: Site, history: list[dict[str, Any]], now: datetime, scheduled
     return {"state": state, "scheduled_time": scheduled_time, "deadline": deadline,
             "overdue_minutes": max(0, int((now - deadline).total_seconds() // 60)),
             "latest_entry": latest, "entries": [e for _, e in candidates]}
+
+
+def evaluate_delta(site: Site, history: list[dict[str, Any]], now: datetime,
+                   buffer_minutes: int = 15) -> dict[str, Any]:
+    """Evaluate delta indexing against the site's delta cron.
+
+    The newest delta entry decides failed/rejected/stuck. A successful entry must
+    have finished after the most recent delta run whose allowed time
+    (delta_max_duration_minutes + buffer) has fully elapsed; otherwise the delta
+    run is missing.
+    """
+    now = now.astimezone(UTC)
+    allowed = timedelta(minutes=site.delta_max_duration_minutes + buffer_minutes)
+    expected = croniter(site.delta_cron, now - allowed + timedelta(microseconds=1)).get_prev(datetime)
+    expected = expected.replace(tzinfo=UTC)
+    deadline = expected + allowed
+    timed = []
+    for entry in history:
+        try:
+            timed.append((datetime.fromtimestamp(float(entry["timeStamp"]) / 1000, UTC), entry))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    entry_time, latest = max(timed, key=lambda pair: pair[0]) if timed else (None, None)
+    overdue = 0
+    if latest is None:
+        state = "missing"
+    else:
+        state = classify_entry(latest)
+        if state == "in_progress":
+            state = "stuck" if now >= entry_time + allowed else "pending"
+            overdue = max(0, int((now - entry_time - allowed).total_seconds() // 60))
+        elif state == "ok" and entry_time < expected:
+            state = "missing"
+    if state == "missing":
+        # Measure from the first delta run missed after the newest upload, so a
+        # long outage reports its full length rather than one cron interval.
+        missed_deadline = deadline
+        if entry_time is not None:
+            first_missed = croniter(site.delta_cron, entry_time).get_next(datetime).replace(tzinfo=UTC)
+            missed_deadline = min(deadline, first_missed + allowed)
+        overdue = max(0, int((now - missed_deadline).total_seconds() // 60))
+    return {"state": state, "latest_entry": latest, "entry_time": entry_time,
+            "scheduled_time": expected, "deadline": deadline, "overdue_minutes": overdue}

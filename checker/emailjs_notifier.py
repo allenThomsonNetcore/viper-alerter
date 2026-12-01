@@ -24,7 +24,6 @@ class EmailJSNotifier:
             ("EMAILJS_SERVICE_ID", cfg.emailjs_service_id),
             ("EMAILJS_TEMPLATE_ID", cfg.emailjs_template_id),
             ("EMAILJS_PUBLIC_KEY", cfg.emailjs_public_key),
-            ("EMAILJS_TO_EMAIL", cfg.emailjs_to_email),
         ) if not value]
         if missing:
             raise RuntimeError(f"EmailJS configuration missing: {', '.join(missing)}")

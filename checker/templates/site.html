@@ -7,6 +7,22 @@
     <div><p class="eyebrow">SITE RUN HISTORY</p><h1 class="break-word">{{ site_key }}</h1><p class="lede">{{ region }} <span class="tag">{{ rows[0].version }}</span> <span class="tag tag-soft">{{ rows[0].app }}</span></p>{% if rows[0].cron_description %}<p class="lede site-schedule">Schedule: {{ rows[0].cron_description }} <span class="cell-sub">Cron: <code>{{ rows[0].cron }}</code></span></p>{% endif %}</div>
     {% if rows[0].status_url %}<a class="button button-primary" href="{{ rows[0].status_url }}" target="_blank" rel="noopener">Open live status API ↗</a>{% endif %}
   </section>
+  {% if delta_run %}{% set dentry = delta_run.latest_entry or {} %}
+  <section class="content-card">
+    <div class="card-heading"><div><h2>Delta indexing</h2><p>Delta schedule: {{ delta_run.delta_cron_description }} · max {{ delta_run.delta_max_duration_minutes }} min <span class="cell-sub">Cron: <code>{{ delta_run.delta_cron }}</code></span></p></div><a class="icon-link" href="{{ delta_run.status_url }}" target="_blank" rel="noopener">Open delta API ↗</a></div>
+    <div class="table-wrap">
+      <table><thead><tr><th>State</th><th>Expected delta run (IST)</th><th>Checked (IST)</th><th>Latest delta entry</th><th>Alert sent</th><th>Message</th></tr></thead>
+      <tbody><tr>
+        <td data-label="State"><span class="state-pill state-{{ delta_run.state|replace('_', '-') }}"><span class="state-dot"></span>{{ "not checked yet" if delta_run.state == "no_data" else delta_run.state|replace('_', ' ') }}</span></td>
+        <td data-label="Expected delta run (IST)">{% if delta_run.scheduled_time %}<time class="ist-time" data-utc="{{ delta_run.scheduled_time }}">{{ delta_run.scheduled_time }}</time>{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td data-label="Checked (IST)">{% if delta_run.checked_at %}<time class="ist-time" data-utc="{{ delta_run.checked_at }}">{{ delta_run.checked_at }}</time>{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td data-label="Latest delta entry">{% if dentry %}{{ dentry.status or "Unknown" }}{% if dentry.code is defined %} · {{ dentry.code }}{% endif %}{% if dentry.productCount is defined %}<span class="cell-sub">{{ dentry.productCount }} products</span>{% endif %}{% else %}<span class="muted">—</span>{% endif %}</td>
+        <td data-label="Alert"><span class="alert-indicator {{ 'alert-sent' if delta_run.alert_sent else 'alert-none' }}">{{ "Sent" if delta_run.alert_sent else "—" }}</span></td>
+        <td data-label="Message" class="message-cell">{{ delta_run.error_message or dentry.message or "" }}</td>
+      </tr></tbody></table>
+    </div>
+  </section>
+  {% endif %}
   <section class="content-card">
     {% if rows|length == 1 and rows[0].state == 'no_data' %}
     <div class="empty-state"><span class="state-pill state-no-data">Not checked yet</span><h3>No check has been recorded for this site</h3><p>The status history will appear here after the scheduled checker runs. You can open the feed status API above to inspect it now.</p></div>
