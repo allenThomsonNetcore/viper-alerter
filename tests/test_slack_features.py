@@ -173,37 +173,53 @@ def _overview(rows):
     return {"rows": rows, "headline": "1 site is failing right now", "refreshed_at": "2026-12-02T04:45:00+00:00"}
 
 
-def _live_row(site_key, state, api_status, code=200, delta=None, error=""):
-    return {"site_key": site_key, "region": "anz-gcp", "app": "shopify", "state": state,
-            "api_status": api_status, "code": code, "timestamp_ms": 1796095937000, "error": error, "detail": "",
-            "cron": "*/30 * * * *", "cron_description": "Every 30 minutes",
+def _live_row(site_key, state, api_status, code=200, delta=None, error="", group="success"):
+    return {"site_key": site_key, "region": "anz-gcp", "app": "shopify", "version": "v1", "state": state,
+            "group": group, "api_status": api_status, "code": code, "timestamp_ms": 1796095937000,
+            "error": error, "detail": "", "cron": "*/30 * * * *", "cron_description": "Every 30 minutes",
             "status_url": f"https://feed-g-anz.unbxd.io/api/{site_key}/catalog/status",
             "delta": delta, "delta_cron": "*/15 * * * *" if delta else "",
             "delta_cron_description": "Every 15 minutes" if delta else ""}
 
 
-def test_app_home_view_shows_live_api_status_crons_and_links():
+def test_app_home_view_is_one_line_per_site_grouped_by_status():
     delta = {"state": "failure", "api_status": "FAILED", "code": 400, "timestamp_ms": 1795999562000,
              "error": "", "detail": "", "status_url": "https://feed-g-anz.unbxd.io/api/zamels/catalog/delta/status"}
-    rows = [_live_row("zamels", "success", "INDEXED", delta=delta),
-            _live_row("stancash", "no_status", "", code=None, error="timeout")]
-    text = str(web._app_home_view(_overview(rows), "https://viper.example.com"))
-    assert "1 site is failing right now" in text
-    assert "Live from the status APIs at 2 Dec, 10:15 AM IST" in text
-    assert ":large_green_circle: INDEXED 200, 1 Dec, 9:02 AM IST" in text
-    assert ":red_circle: FAILED 400" in text
-    assert ":warning: Status API unavailable" in text
-    assert "Every 30 minutes  `*/30 * * * *`" in text and "Every 15 minutes  `*/15 * * * *`" in text
-    assert "<https://feed-g-anz.unbxd.io/api/zamels/catalog/delta/status|Delta API>" in text
-    assert "*Delta:* off" in text
-    assert "https://viper.example.com/site/zamels?region=anz-gcp" in text
+    rows = [_live_row("zamels", "success", "INDEXED", delta=delta, group="attention"),
+            _live_row("stancash", "no_status", "", code=None, error="timeout", group="no_status")]
+    view = web._app_home_view(_overview(rows), "https://viper.example.com")
+    sections = [b["text"]["text"] for b in view["blocks"] if b["type"] == "section"]
+    assert view["blocks"][0]["text"]["text"] == "1 site is failing right now"
+    # Each group is one section: a heading line, then one line per site.
+    failing = next(text for text in sections if "Failing" in text).split("\n")
+    assert failing[0] == ":red_circle:  *Failing  ·  1*"
+    assert failing[1] == ("*<https://feed-g-anz.unbxd.io/api/zamels/catalog/status|zamels>*  ·  anz-gcp  —  "
+                          "Full :large_green_circle: INDEXED 200 (1 Dec, every 30m)  ·  "
+                          "<https://feed-g-anz.unbxd.io/api/zamels/catalog/delta/status|Delta> "
+                          ":red_circle: FAILED 400 (30 Nov, every 15m)")
+    no_status = next(text for text in sections if "No status" in text).split("\n")
+    assert no_status[1].endswith("Full :warning: unavailable (1 Dec, every 30m)")
+    assert "Delta" not in no_status[1]                     # no delta mention for sites without it
+    assert "|Full API>" not in str(view) and "/site/" not in str(view)
 
 
-def test_app_home_view_stays_within_slack_block_limit_and_works_without_dashboard_url():
-    view = web._app_home_view(_overview([_live_row(f"site-{i}", "success", "INDEXED") for i in range(150)]), "")
+def test_short_cron_and_same_day_time():
+    assert web._short_cron("*/30 * * * *") == "every 30m"
+    assert web._short_cron("0 * * * *") == "hourly"
+    assert web._short_cron("44 */3 * * *") == "every 3h"
+    assert web._short_cron("55 2 * * *") == "daily 02:55"
+    assert web._short_cron("0 9 * * 1") == "`0 9 * * 1`"
+    now = web.datetime(2026, 12, 1, 6, 0, tzinfo=web.timezone.utc)
+    snap = {"state": "success", "api_status": "INDEXED", "code": 200, "timestamp_ms": 1796095937000}
+    assert web._live_text(snap, "*/30 * * * *", now) == ":large_green_circle: INDEXED 200 (9:02 AM, every 30m)"
+
+
+def test_app_home_view_fits_many_sites_within_slack_limits():
+    rows = [_live_row(f"ss-unbxd-site-number-{i:03d}-prod", "success", "INDEXED") for i in range(300)]
+    view = web._app_home_view(_overview(rows), "")
     assert len(view["blocks"]) <= 100
-    assert "60 more sites" in str(view)
-    assert "Open dashboard" not in str(view)
+    assert all(len(b["text"]["text"]) <= 3000 for b in view["blocks"] if b["type"] == "section")
+    assert sum(b["text"]["text"].count("|ss-unbxd-site-number") for b in view["blocks"] if b["type"] == "section") == 300
 
 
 def test_app_home_publishes_loading_then_live_view_and_reuses_it_for_a_minute(monkeypatch):
