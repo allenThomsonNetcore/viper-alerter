@@ -128,3 +128,93 @@ def test_slash_command_rejects_bad_signature(monkeypatch):
                                           headers={"X-Slack-Request-Timestamp": str(int(time.time())),
                                                    "X-Slack-Signature": "v0=bad"})
     assert response.status_code == 401
+
+
+def _signed_post(client, path, body, secret="secret", content_type="application/json"):
+    ts = str(int(time.time()))
+    sig = "v0=" + hmac.new(secret.encode(), f"v0:{ts}:{body}".encode(), hashlib.sha256).hexdigest()
+    return client.post(path, data=body, headers={"Content-Type": content_type,
+                                                 "X-Slack-Request-Timestamp": ts, "X-Slack-Signature": sig})
+
+
+def test_slack_events_answers_url_verification(monkeypatch):
+    monkeypatch.setattr(web, "load_config", lambda: Config(slack_signing_secret="secret"))
+    client = web.app.test_client()
+    response = _signed_post(client, "/slack/events", '{"type": "url_verification", "challenge": "abc123"}')
+    assert response.status_code == 200 and response.json == {"challenge": "abc123"}
+    bad = client.post("/slack/events", data='{"type": "url_verification", "challenge": "x"}',
+                      headers={"Content-Type": "application/json", "X-Slack-Request-Timestamp": str(int(time.time())),
+                               "X-Slack-Signature": "v0=bad"})
+    assert bad.status_code == 401
+
+
+def test_app_home_opened_publishes_in_background(monkeypatch):
+    monkeypatch.setattr(web, "load_config", lambda: Config(slack_signing_secret="secret"))
+    started = []
+
+    class Thread:
+        def __init__(self, target=None, args=(), name=None, daemon=None):
+            started.append((target, args))
+        def start(self):
+            pass
+
+    monkeypatch.setattr(web.threading, "Thread", Thread)
+    client = web.app.test_client()
+    body = '{"type": "event_callback", "event": {"type": "app_home_opened", "tab": "home", "user": "U42"}}'
+    assert _signed_post(client, "/slack/events", body).status_code == 200
+    assert len(started) == 1 and started[0][0] is web._publish_app_home and started[0][1][1] == "U42"
+    started.clear()
+    messages_tab = '{"type": "event_callback", "event": {"type": "app_home_opened", "tab": "messages", "user": "U42"}}'
+    _signed_post(client, "/slack/events", messages_tab)
+    assert started == []  # only the Home tab gets a view
+
+
+def _overview(rows):
+    return {"rows": rows, "headline": "1 site is failing right now", "refreshed_at": "2026-12-02T04:45:00+00:00"}
+
+
+def _live_row(site_key, state, api_status, code=200, delta=None, error=""):
+    return {"site_key": site_key, "region": "anz-gcp", "app": "shopify", "state": state,
+            "api_status": api_status, "code": code, "timestamp_ms": 1796095937000, "error": error, "detail": "",
+            "cron": "*/30 * * * *", "cron_description": "Every 30 minutes",
+            "status_url": f"https://feed-g-anz.unbxd.io/api/{site_key}/catalog/status",
+            "delta": delta, "delta_cron": "*/15 * * * *" if delta else "",
+            "delta_cron_description": "Every 15 minutes" if delta else ""}
+
+
+def test_app_home_view_shows_live_api_status_crons_and_links():
+    delta = {"state": "failure", "api_status": "FAILED", "code": 400, "timestamp_ms": 1795999562000,
+             "error": "", "detail": "", "status_url": "https://feed-g-anz.unbxd.io/api/zamels/catalog/delta/status"}
+    rows = [_live_row("zamels", "success", "INDEXED", delta=delta),
+            _live_row("stancash", "no_status", "", code=None, error="timeout")]
+    text = str(web._app_home_view(_overview(rows), "https://viper.example.com"))
+    assert "1 site is failing right now" in text
+    assert "Live from the status APIs at 2 Dec, 10:15 AM IST" in text
+    assert ":large_green_circle: INDEXED 200, 1 Dec, 9:02 AM IST" in text
+    assert ":red_circle: FAILED 400" in text
+    assert ":warning: Status API unavailable" in text
+    assert "Every 30 minutes  `*/30 * * * *`" in text and "Every 15 minutes  `*/15 * * * *`" in text
+    assert "<https://feed-g-anz.unbxd.io/api/zamels/catalog/delta/status|Delta API>" in text
+    assert "*Delta:* off" in text
+    assert "https://viper.example.com/site/zamels?region=anz-gcp" in text
+
+
+def test_app_home_view_stays_within_slack_block_limit_and_works_without_dashboard_url():
+    view = web._app_home_view(_overview([_live_row(f"site-{i}", "success", "INDEXED") for i in range(150)]), "")
+    assert len(view["blocks"]) <= 100
+    assert "60 more sites" in str(view)
+    assert "Open dashboard" not in str(view)
+
+
+def test_app_home_publishes_loading_then_live_view_and_reuses_it_for_a_minute(monkeypatch):
+    published, fetches = [], []
+    monkeypatch.setattr(web, "_store", lambda: None)
+    monkeypatch.setattr(web, "_live_sites", lambda cfg, store=None: fetches.append(1) or [_live_row("zamels", "success", "INDEXED")])
+    monkeypatch.setattr(web, "_views_publish", lambda cfg, user, view: published.append(view["blocks"][0]["text"]["text"]))
+    monkeypatch.setitem(web._app_home_cache, "overview", None)
+    cfg = Config(slack_bot_token="xoxb")
+    web._publish_app_home(cfg, "U1")
+    assert published == ["Checking live status…", "No failures reported across 1 site"]
+    published.clear()
+    web._publish_app_home(cfg, "U2")           # within 60s: no loading view, no new API calls
+    assert published == ["No failures reported across 1 site"] and len(fetches) == 1

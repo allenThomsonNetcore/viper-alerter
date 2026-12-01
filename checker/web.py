@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from flask import Flask, abort, flash, jsonify, redirect, render_template, request, session, url_for
 
@@ -24,7 +24,7 @@ from checker.changelog import CHANGELOG
 from checker.config import load_config
 from checker.csv_loader import (SITE_FIELDS, GoogleSheetLoader, LocalLoader, ObjectStorageLoader, Site,
                                 describe_cron, merge_site_configs, parse_sites, site_config_record)
-from checker.notifiers import format_epoch_ms_ist
+from checker.notifiers import IST, format_epoch_ms_ist
 from checker.service import run_checks
 from checker.status_client import StatusClient, status_url
 from checker.supabase_store import SupabaseAPIError, SupabaseStore
@@ -59,7 +59,7 @@ def _store() -> SupabaseStore:
 def protect_routes() -> Any:
     """Require a bearer token for cron and a session for dashboard routes."""
     cfg = load_config()
-    if request.path in {"/healthz", "/login", "/favicon.ico", "/slack/commands"} or request.path.startswith("/static/"):
+    if request.path in {"/healthz", "/login", "/favicon.ico", "/slack/commands", "/slack/events"} or request.path.startswith("/static/"):
         return None
     if request.path.startswith("/internal/run-checks"):
         token = request.headers.get("Authorization", "")
@@ -171,6 +171,8 @@ def _live_sites(cfg, store: SupabaseStore | None = None) -> list[dict[str, Any]]
 
     def fetch(site):
         row = {"site_key": site.site_key, "region": site.region, "version": site.version, "app": site.app,
+               "cron": site.cron, "cron_description": describe_cron(site.cron),
+               "delta_cron": site.delta_cron, "delta_cron_description": describe_cron(site.delta_cron) if site.delta else "",
                **snapshot(site, "full")}
         row["delta"] = snapshot(site, "delta") if site.delta else None
         return row
@@ -449,6 +451,131 @@ def save_notification_groups():
     return redirect(url_for("settings"))
 
 
+APP_HOME_SITE_LIMIT = 90  # Slack allows 100 blocks per Home view
+APP_HOME_CACHE_SECONDS = 60
+LIVE_EMOJI = {"success": ":large_green_circle:", "indexing": ":large_yellow_circle:",
+              "rejected": ":red_circle:", "failure": ":red_circle:", "no_status": ":white_circle:"}
+_app_home_cache: dict[str, Any] = {"at": 0.0, "overview": None}
+_app_home_lock = Lock()
+
+
+def _slack_time(value: datetime) -> str:
+    """Short IST time for Slack text, e.g. 1 Dec, 4:30 PM IST."""
+    value = value.astimezone(IST)
+    return f"{value.day} {value:%b}, {value:%I:%M %p}".replace(", 0", ", ") + " IST"
+
+
+def _slack_ms_time(epoch_ms: Any) -> str:
+    try:
+        return _slack_time(datetime.fromtimestamp(float(epoch_ms) / 1000, timezone.utc))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def _live_text(snapshot: dict[str, Any]) -> str:
+    """One feed's live API result, e.g. ':red_circle: FAILED 400, 2 Dec, 9:02 AM IST'."""
+    if snapshot.get("error"):
+        return ":warning: Status API unavailable"
+    status = snapshot.get("api_status") or "No status"
+    code = snapshot.get("code")
+    text = f"{LIVE_EMOJI.get(snapshot.get('state'), ':white_circle:')} {status}{f' {code}' if code is not None else ''}"
+    when = _slack_ms_time(snapshot.get("timestamp_ms"))
+    if when:
+        text += f", {when}"
+    elif snapshot.get("detail"):
+        text += f" ({snapshot['detail']})"
+    return text
+
+
+def _cached_live_overview(cfg) -> dict[str, Any]:
+    """Live overview for Slack Home, reused for a minute so repeated opens don't refetch every API."""
+    with _app_home_lock:
+        if _app_home_cache["overview"] is None or time.monotonic() - _app_home_cache["at"] > APP_HOME_CACHE_SECONDS:
+            try:
+                store = _store()
+            except Exception:
+                store = None
+            _app_home_cache["overview"] = _live_overview(cfg, store)
+            _app_home_cache["at"] = time.monotonic()
+        return _app_home_cache["overview"]
+
+
+def _app_home_loading_view() -> dict[str, Any]:
+    return {"type": "home", "blocks": [
+        {"type": "header", "text": {"type": "plain_text", "text": "Checking live status…"}},
+        {"type": "context", "elements": [{"type": "mrkdwn", "text":
+            "Calling every site's status APIs. This takes a few seconds."}]}]}
+
+
+def _app_home_view(overview: dict[str, Any], dashboard_url: str) -> dict[str, Any]:
+    """Block Kit view for the Slack Home tab: every site's current full and delta status from the status APIs."""
+    rows = overview["rows"]
+    fetched = _slack_time(datetime.fromisoformat(overview["refreshed_at"]))
+    blocks: list[dict[str, Any]] = [
+        {"type": "header", "text": {"type": "plain_text", "text": overview["headline"]}},
+        {"type": "context", "elements": [{"type": "mrkdwn", "text":
+            f"Live from the status APIs at {fetched}. Reopen this tab to refresh. Cron schedules are UTC."}]},
+    ]
+    if dashboard_url:
+        blocks.append({"type": "actions", "elements": [
+            {"type": "button", "text": {"type": "plain_text", "text": "Open dashboard"},
+             "url": dashboard_url, "style": "primary"},
+            {"type": "button", "text": {"type": "plain_text", "text": "Docs"}, "url": f"{dashboard_url}/docs"}]})
+    blocks.append({"type": "divider"})
+    for row in rows[:APP_HOME_SITE_LIMIT]:
+        name = row["site_key"]
+        if dashboard_url:
+            name = f"<{dashboard_url}/site/{quote(row['site_key'])}?region={quote(row['region'])}|{row['site_key']}>"
+        lines = [f"*{name}*  ·  {row['region']}  ·  {row['app']}",
+                 f"*Full:* {_live_text(row)}\n      {row.get('cron_description', '')}  `{row.get('cron', '')}`"]
+        links = [f"<{row['status_url']}|Full API>"]
+        if row.get("delta"):
+            lines.append(f"*Delta:* {_live_text(row['delta'])}"
+                         f"\n      {row.get('delta_cron_description', '')}  `{row.get('delta_cron', '')}`")
+            links.append(f"<{row['delta']['status_url']}|Delta API>")
+        else:
+            lines.append("*Delta:* off")
+        lines.append("  ·  ".join(links))
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)}})
+    if len(rows) > APP_HOME_SITE_LIMIT:
+        more = len(rows) - APP_HOME_SITE_LIMIT
+        blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text":
+            f"{more} more site{'s' if more != 1 else ''} on the dashboard's Live status page."}]})
+    if not rows:
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "No sites are configured yet."}})
+    return {"type": "home", "blocks": blocks}
+
+
+def _views_publish(cfg, user_id: str, view: dict[str, Any]) -> None:
+    try:
+        response = requests.post("https://slack.com/api/views.publish",
+                                 headers={"Authorization": f"Bearer {cfg.slack_bot_token}"},
+                                 json={"user_id": user_id, "view": view}, timeout=10)
+        result = response.json() if response.ok else {"ok": False, "error": f"HTTP {response.status_code}"}
+        if not result.get("ok"):
+            LOGGER.error("Slack views.publish failed: %s", result.get("error", "unknown_error"))
+    except (requests.RequestException, ValueError) as exc:
+        LOGGER.error("Slack views.publish request failed (%s)", type(exc).__name__)
+
+
+def _publish_app_home(cfg, user_id: str) -> None:
+    """Show a loading view if the live data must be fetched, then publish the live status view."""
+    if not cfg.slack_bot_token:
+        LOGGER.error("Slack Home not published: SLACK_BOT_TOKEN is not set")
+        return
+    fresh = (_app_home_cache["overview"] is not None
+             and time.monotonic() - _app_home_cache["at"] <= APP_HOME_CACHE_SECONDS)
+    if not fresh:
+        _views_publish(cfg, user_id, _app_home_loading_view())
+    try:
+        view = _app_home_view(_cached_live_overview(cfg), cfg.dashboard_url)
+    except Exception:
+        LOGGER.exception("could not build Slack Home view")
+        view = {"type": "home", "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text":
+                ":warning: Viper Keeper could not load live status right now. Try reopening this tab shortly."}}]}
+    _views_publish(cfg, user_id, view)
+
+
 SLASH_USAGE = ("Usage: `/viper-check [shopify|enrichment]` to run checks, or "
                "`/viper-check status <site key or part of it> [full|delta]` for the latest status.")
 STATUS_MATCH_LIMIT = 5
@@ -538,9 +665,8 @@ def _answer_status_command(cfg, query: str, feed: str, response_url: str) -> Non
     _send_slack_command_result(response_url, message)
 
 
-@app.post("/slack/commands")
-def slack_command():
-    cfg = load_config()
+def _slack_request_is_valid(cfg) -> bool:
+    """Verify Slack's request signature and reject requests older than five minutes."""
     raw_body = request.get_data(cache=True)
     timestamp = request.headers.get("X-Slack-Request-Timestamp", "")
     signature = request.headers.get("X-Slack-Signature", "")
@@ -550,7 +676,31 @@ def slack_command():
         valid_time = False
     base = b"v0:" + timestamp.encode("ascii", errors="ignore") + b":" + raw_body
     expected = "v0=" + hmac.new(cfg.slack_signing_secret.encode(), base, "sha256").hexdigest()
-    if not cfg.slack_signing_secret or not valid_time or not hmac.compare_digest(expected, signature):
+    return bool(cfg.slack_signing_secret) and valid_time and hmac.compare_digest(expected, signature)
+
+
+@app.post("/slack/events")
+def slack_events():
+    """Slack Events API: URL verification, and the app Home tab on app_home_opened."""
+    cfg = load_config()
+    if not _slack_request_is_valid(cfg):
+        abort(401)
+    payload = request.get_json(silent=True) or {}
+    if payload.get("type") == "url_verification":
+        return jsonify({"challenge": payload.get("challenge", "")})
+    event = payload.get("event") or {}
+    if (payload.get("type") == "event_callback" and event.get("type") == "app_home_opened"
+            and event.get("tab", "home") == "home" and event.get("user")):
+        # Slack needs an answer within 3 seconds; build and publish the view in the background.
+        threading.Thread(target=_publish_app_home, args=(cfg, event["user"]),
+                         name="viper-app-home", daemon=True).start()
+    return "", 200
+
+
+@app.post("/slack/commands")
+def slack_command():
+    cfg = load_config()
+    if not _slack_request_is_valid(cfg):
         abort(401)
     if request.form.get("command") != "/viper-check":
         abort(400)
@@ -584,11 +734,8 @@ def slack_command():
     return jsonify({"response_type": "in_channel", "text": reply})
 
 
-@app.get("/")
-def dashboard():
-    """Render current site status table from Supabase."""
-    cfg = load_config()
-    store = _store()
+def _overview(cfg, store) -> dict[str, Any]:
+    """Latest full and delta state for every configured site; shared by the dashboard and Slack Home."""
     history = store.latest_runs()
     recorded = {(row.get("region", ""), row.get("site_key", "")): row for row in _latest_by_site(history)}
     recent = _recent_runs(history)
@@ -618,10 +765,16 @@ def dashboard():
     rows.sort(key=lambda row: (OVERVIEW_GROUPS.index(row["group"]), row["site_key"].lower()))
     board = _board(rows, OVERVIEW_GROUPS, OVERVIEW_LABELS)
     counts = {group: len(members) for group, _, members in board}
-    return render_template("index.html", rows=rows, counts=counts, board=board,
-                           headline=_overview_headline(counts, len(rows)),
-                           csrf_token=_csrf_token(), region_options=sorted(cfg.region_hosts.items()),
-                           last_checked=max((r.get("checked_at", "") for r in rows), default=""))
+    return {"rows": rows, "board": board, "counts": counts, "headline": _overview_headline(counts, len(rows)),
+            "last_checked": max((r.get("checked_at", "") for r in rows), default="")}
+
+
+@app.get("/")
+def dashboard():
+    """Render current site status table from Supabase."""
+    cfg = load_config()
+    return render_template("index.html", **_overview(cfg, _store()), csrf_token=_csrf_token(),
+                           region_options=sorted(cfg.region_hosts.items()))
 
 
 @app.get("/changelog")
@@ -721,7 +874,12 @@ def delete_site(region: str, site_key: str):
 @app.get("/live-status")
 def live_status():
     """Fetch and display the latest status API entry for every CSV site."""
-    rows = _live_sites(load_config(), _store())
+    return render_template("live_status.html", **_live_overview(load_config(), _store()), csrf_token=_csrf_token())
+
+
+def _live_overview(cfg, store) -> dict[str, Any]:
+    """Live status API results for every site, grouped; shared by the Live status page and Slack Home."""
+    rows = _live_sites(cfg, store)
     for row in rows:
         delta_state = row["delta"]["state"] if row.get("delta") else None
         row["app_group"] = "enrichment" if row["app"] == "enrichment" else "commerce"
@@ -736,10 +894,8 @@ def live_status():
     rows.sort(key=lambda row: (LIVE_GROUPS.index(row["group"]), row["site_key"].lower()))
     board = _board(rows, LIVE_GROUPS, LIVE_LABELS)
     counts = {group: len(members) for group, _, members in board}
-    return render_template("live_status.html", rows=rows, counts=counts, board=board,
-                           headline=_live_headline(counts, len(rows)),
-                           refreshed_at=datetime.now(timezone.utc).isoformat(),
-                           csrf_token=_csrf_token())
+    return {"rows": rows, "counts": counts, "board": board, "headline": _live_headline(counts, len(rows)),
+            "refreshed_at": datetime.now(timezone.utc).isoformat()}
 
 
 @app.get("/site/<site_key>")

@@ -36,6 +36,7 @@ class Config:
     slack_bot_token: str = ""
     slack_recipient_ids: list[str] = field(default_factory=list)
     slack_channel_ids: list[str] = field(default_factory=list)
+    dashboard_url: str = ""
     slack_signing_secret: str = ""
     alert_channel: str = "email"
     smtp_host: str = ""
@@ -90,6 +91,8 @@ def load_config() -> Config:
     cfg.slack_bot_token = os.getenv("SLACK_BOT_TOKEN", "")
     cfg.slack_recipient_ids = [x.strip() for x in os.getenv("SLACK_RECIPIENT_IDS", "").split(",") if x.strip()]
     cfg.slack_channel_ids = [x.strip() for x in os.getenv("SLACK_CHANNEL_IDS", "").split(",") if x.strip()]
+    # Public dashboard address for links in Slack. Render sets RENDER_EXTERNAL_URL itself.
+    cfg.dashboard_url = (os.getenv("DASHBOARD_URL") or os.getenv("RENDER_EXTERNAL_URL", "")).rstrip("/")
     cfg.slack_signing_secret = os.getenv("SLACK_SIGNING_SECRET", "")
     cfg.alert_channel = os.getenv("ALERT_CHANNEL", "email").strip().lower()
     if cfg.alert_channel not in {"email", "slack", "both"}:

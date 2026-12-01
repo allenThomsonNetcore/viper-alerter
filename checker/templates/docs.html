@@ -85,6 +85,7 @@
 
       <section id="slack" class="docs-section">
         <h2>Slack commands</h2>
+        <p>Open the Viper Keeper app in Slack and its <strong>Home</strong> tab lists every site's current full and delta status straight from the status APIs, with their cron schedules and links to those APIs. It fetches live each time you open it (reusing the result for up to a minute), like the Live status page.</p>
         <p>Anyone in the workspace can use <code>/viper-check</code>. Replies appear where the command was typed: in a channel everyone there sees them, in a DM they stay in that DM. Mistyped commands get a usage hint only you can see.</p>
         <div class="table-wrap">
           <table>
@@ -154,7 +155,8 @@
               <tr><td class="primary" data-l="Variable"><code>SLACK_BOT_TOKEN</code></td><td data-l="Purpose">The Slack bot that sends DMs and channel posts.</td></tr>
               <tr><td class="primary" data-l="Variable"><code>SLACK_CHANNEL_IDS</code></td><td data-l="Purpose">Fallback channels for groups with none, and config error alerts.</td></tr>
               <tr><td class="primary" data-l="Variable"><code>SLACK_RECIPIENT_IDS</code></td><td data-l="Purpose">Users who receive config error alerts.</td></tr>
-              <tr><td class="primary" data-l="Variable"><code>SLACK_SIGNING_SECRET</code></td><td data-l="Purpose">Verifies that <code>/viper-check</code> requests come from Slack.</td></tr>
+              <tr><td class="primary" data-l="Variable"><code>SLACK_SIGNING_SECRET</code></td><td data-l="Purpose">Verifies that <code>/viper-check</code> and Slack Home requests come from Slack.</td></tr>
+              <tr><td class="primary" data-l="Variable"><code>DASHBOARD_URL</code></td><td data-l="Purpose">Optional. Dashboard address used in Slack links; defaults to Render's own URL.</td></tr>
               <tr><td class="primary" data-l="Variable"><code>EMAILJS_*</code></td><td data-l="Purpose">EmailJS service, template and keys for email alerts.</td></tr>
               <tr><td class="primary" data-l="Variable"><code>SUPABASE_URL</code>, <code>SUPABASE_SERVICE_ROLE_KEY</code></td><td data-l="Purpose">Where runs, alerts, sites and recipients are stored.</td></tr>
               <tr><td class="primary" data-l="Variable"><code>DASHBOARD_USER</code>, <code>DASHBOARD_PASSWORD</code></td><td data-l="Purpose">Dashboard sign-in.</td></tr>
