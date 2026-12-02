@@ -1,0 +1,118 @@
+{% extends "base.html" %}
+{% block title %}Test delivery · Viper Keeper{% endblock %}
+{% macro send_one(kind, target) -%}
+<form action="/test-delivery" method="post" onsubmit="this.querySelector('button').disabled=true">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="kind" value="{{ kind }}">
+  <input type="hidden" name="target" value="{{ target }}">
+  <button class="button button-quiet" type="submit">Send test</button>
+</form>
+{%- endmacro %}
+{% block content %}
+<main class="wrap">
+  <p class="crumbs"><a href="/settings">Settings</a> / Test delivery</p>
+  <section class="heading">
+    <div class="heading-text">
+      <h1>Test delivery</h1>
+      <p class="heading-sub">Send a short test message to check that alerts reach each Slack user, Slack channel and email address. Tests are not recorded as alerts.</p>
+    </div>
+  </section>
+
+  <dl class="facts test-facts">
+    <dt>Slack bot token</dt><dd>{% if slack_ready %}<span class="status s-ok">Set</span>{% else %}<span class="status s-bad">Missing</span> <span class="muted">Slack tests will fail until SLACK_BOT_TOKEN is set.</span>{% endif %}</dd>
+    <dt>EmailJS</dt><dd>{% if email_ready %}<span class="status s-ok">Set</span>{% else %}<span class="status s-bad">Incomplete</span> <span class="muted">Email tests need EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID and EMAILJS_PUBLIC_KEY.</span>{% endif %}</dd>
+    <dt>Alert channel</dt><dd>{{ alert_channel }}{% if alert_channel == 'email' %} <span class="muted">Tests still go to Slack, but real alerts skip Slack until ALERT_CHANNEL is slack or both.</span>{% elif alert_channel == 'slack' %} <span class="muted">Tests still send email, but real alerts skip email until ALERT_CHANNEL is email or both.</span>{% endif %}</dd>
+  </dl>
+
+  {% if error %}<div class="notice notice-error" role="alert">{{ error }}</div>{% endif %}
+  {% if results %}
+  <section class="section" aria-live="polite">
+    <h2>Results</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Recipient</th><th>Type</th><th>Result</th></tr></thead>
+        <tbody>{% for result in results %}
+          <tr>
+            <td class="primary" data-l="Recipient"><code>{{ result.target or "(empty)" }}</code></td>
+            <td data-l="Type">{{ result.kind }}</td>
+            <td data-l="Result">{% if result.ok %}<span class="status s-ok">Sent</span>{% else %}<span class="status s-bad">Failed</span><span class="sub message">{{ result.message }}</span>{% endif %}</td>
+          </tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
+
+  {% for key, title, targets in groups %}
+  <section class="section">
+    <div class="toolbar">
+      <h2>{{ title }} recipients</h2>
+      {% if targets %}
+      <form action="/test-delivery" method="post" onsubmit="this.querySelector('button').disabled=true">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="group" value="{{ key }}">
+        <button class="button button-primary" type="submit">Send to all {{ targets|length }}</button>
+      </form>
+      {% endif %}
+    </div>
+    {% if targets %}
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Recipient</th><th>Type</th><th><span class="sr-only">Send</span></th></tr></thead>
+        <tbody>{% for kind, target in targets %}
+          <tr>
+            <td class="primary" data-l="Recipient"><code>{{ target }}</code></td>
+            <td data-l="Type">{{ kinds[kind] }}</td>
+            <td data-l="Send">{{ send_one(kind, target) }}</td>
+          </tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="muted">No recipients saved for {{ title }}. Add them on the <a href="/settings">Settings</a> page.</p>
+    {% endif %}
+  </section>
+  {% endfor %}
+
+  {% if fallback_channels %}
+  <section class="section">
+    <div class="toolbar">
+      <h2>Fallback channels</h2>
+      <form action="/test-delivery" method="post" onsubmit="this.querySelector('button').disabled=true">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="group" value="fallback">
+        <button class="button button-primary" type="submit">Send to all {{ fallback_channels|length }}</button>
+      </form>
+    </div>
+    <p class="muted">From SLACK_CHANNEL_IDS. Used by a group with no channels saved, and for config error alerts.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Recipient</th><th>Type</th><th><span class="sr-only">Send</span></th></tr></thead>
+        <tbody>{% for channel in fallback_channels %}
+          <tr>
+            <td class="primary" data-l="Recipient"><code>{{ channel }}</code></td>
+            <td data-l="Type">Slack channel</td>
+            <td data-l="Send">{{ send_one('slack_channel', channel) }}</td>
+          </tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
+
+  <section class="section">
+    <h2>Test another recipient</h2>
+    <p class="muted" style="margin:6px 0 16px">Check an ID or address before saving it on the Settings page.</p>
+    <form class="form-grid test-form" action="/test-delivery" method="post" onsubmit="this.querySelector('button').disabled=true">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label class="field" for="test-kind">Type
+        <select id="test-kind" name="kind">{% for value, label in kinds.items() %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select>
+      </label>
+      <label class="field" for="test-target">Member ID, channel ID or email
+        <input id="test-target" name="target" required autocomplete="off" placeholder="U0123ABCD">
+      </label>
+      <div class="form-actions full"><button class="button button-primary" type="submit">Send test</button></div>
+    </form>
+  </section>
+</main>
+{% endblock %}

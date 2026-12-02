@@ -21,10 +21,11 @@ from flask import Flask, abort, flash, jsonify, redirect, render_template, reque
 
 from checker import __version__
 from checker.changelog import CHANGELOG
-from checker.config import load_config
+from checker.config import Config, load_config
 from checker.csv_loader import (SITE_FIELDS, GoogleSheetLoader, LocalLoader, ObjectStorageLoader, Site,
                                 describe_cron, merge_site_configs, parse_sites, site_config_record)
-from checker.notifiers import IST, format_epoch_ms_ist
+from checker.emailjs_notifier import EmailJSNotifier
+from checker.notifiers import IST, SlackWebAPINotifier, format_epoch_ms_ist, format_ist
 from checker.service import run_checks
 from checker.status_client import StatusClient, status_url
 from checker.supabase_store import SupabaseAPIError, SupabaseStore
@@ -836,6 +837,81 @@ def docs():
     return render_template("docs.html", csrf_token=_csrf_token(), buffer_minutes=cfg.buffer_minutes,
                            alert_channel=cfg.alert_channel, region_hosts=sorted(cfg.region_hosts.items()),
                            recent_runs_length=RECENT_RUNS_LENGTH, status_match_limit=STATUS_MATCH_LIMIT)
+
+
+TEST_KINDS = {"slack_user": "Slack user", "slack_channel": "Slack channel", "email": "Email"}
+TEST_TARGET_PATTERNS = {"slack_user": r"[A-Z0-9]+", "slack_channel": r"[CG][A-Z0-9]+",
+                        "email": r"[^\s@,]+@[^\s@,]+\.[^\s@,]+"}
+TEST_SEND_LIMIT = 50
+
+
+def _send_test_message(cfg, kind: str, target: str) -> tuple[bool, str]:
+    """Send one test message to a single Slack user, Slack channel or email address."""
+    now = datetime.now(timezone.utc)
+    subject = "Viper Keeper test alert"
+    body = (f"This is a test from the Viper Keeper dashboard, sent at {format_ist(now)}. "
+            f"If you can read it, Viper Keeper alerts reach this {TEST_KINDS[kind].lower()}. No action needed.")
+    try:
+        if kind in {"slack_user", "slack_channel"}:
+            if not cfg.slack_bot_token:
+                return False, "SLACK_BOT_TOKEN is not set in Render"
+            users, channels = ([target], []) if kind == "slack_user" else ([], [target])
+            SlackWebAPINotifier(cfg.slack_bot_token, users, channels).send(subject, body)
+        else:
+            # Only the address under test: CC and BCC from the environment are left out.
+            email_cfg = Config(**{**cfg.__dict__, "emailjs_to_email": target,
+                                  "emailjs_cc_emails": [], "emailjs_bcc_emails": []})
+            EmailJSNotifier(email_cfg).send(subject, body, {"state": "test", "site_key": "(test message)",
+                                                            "checked_at": format_ist(now)})
+    except Exception as exc:  # report the provider's reason on the page
+        return False, str(exc)
+    return True, "Sent"
+
+
+def _test_targets(group_settings: dict[str, dict[str, Any]], group: str) -> list[tuple[str, str]]:
+    """Every saved recipient of one group as (kind, target)."""
+    settings = group_settings.get(group, {})
+    return ([("slack_user", value) for value in settings.get("slack_recipients") or []]
+            + [("slack_channel", value) for value in settings.get("slack_channels") or []]
+            + [("email", value) for value in settings.get("email_recipients") or []])
+
+
+@app.route("/test-delivery", methods=["GET", "POST"])
+def test_delivery():
+    """Send test messages to saved or typed recipients and show the result for each."""
+    cfg = load_config()
+    group_settings = {row["group_key"]: row for row in _store().notification_groups()}
+    results: list[dict[str, Any]] = []
+    error = ""
+    if request.method == "POST":
+        submitted = request.form.get("csrf_token", "")
+        expected = session.get("csrf_token", "")
+        if not expected or not hmac.compare_digest(submitted, expected):
+            abort(400, description="The form expired. Refresh the page and try again.")
+        group = request.form.get("group", "")
+        if group in {"commerce", "enrichment"}:
+            targets = _test_targets(group_settings, group)
+        elif group == "fallback":
+            targets = [("slack_channel", value) for value in cfg.slack_channel_ids]
+        else:
+            targets = [(request.form.get("kind", ""), request.form.get("target", "").strip())]
+        for kind, target in targets[:TEST_SEND_LIMIT]:
+            if kind not in TEST_KINDS or not re.fullmatch(TEST_TARGET_PATTERNS[kind], target):
+                results.append({"kind": TEST_KINDS.get(kind, "Unknown"), "target": target, "ok": False,
+                                "message": "Not a valid " + TEST_KINDS.get(kind, "recipient").lower()
+                                           + (" ID (use capitals, e.g. U0123ABCD or C0123ABCD)" if kind != "email" else "")})
+                continue
+            ok, message = _send_test_message(cfg, kind, target)
+            results.append({"kind": TEST_KINDS[kind], "target": target, "ok": ok, "message": message})
+        if not targets:
+            error = "That group has no saved recipients yet. Add them on the Settings page first."
+    email_ready = all((cfg.emailjs_service_id, cfg.emailjs_template_id, cfg.emailjs_public_key))
+    return render_template("test_delivery.html", csrf_token=_csrf_token(), results=results, error=error,
+                           groups=[(key, title, _test_targets(group_settings, key))
+                                   for key, title in (("commerce", "Commerce"), ("enrichment", "Enrichment"))],
+                           fallback_channels=cfg.slack_channel_ids, kinds=TEST_KINDS,
+                           alert_channel=cfg.alert_channel, slack_ready=bool(cfg.slack_bot_token),
+                           email_ready=email_ready)
 
 
 @app.get("/settings")

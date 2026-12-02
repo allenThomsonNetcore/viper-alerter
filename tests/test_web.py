@@ -272,3 +272,75 @@ def test_changelog_page_lists_current_release_with_docs_links(monkeypatch):
     assert b"Version 1.1.0" in response.data and b"Current" in response.data
     assert b"Slack command" in response.data and b'href="/docs#slack"' in response.data
     assert b'href="/changelog"' in response.data           # version label links here
+
+
+def _signed_in_client(monkeypatch, cfg, groups):
+    from checker import web
+
+    class Store:
+        def notification_groups(self):
+            return groups
+
+    monkeypatch.setattr(web, "load_config", lambda: cfg)
+    monkeypatch.setattr(web, "_store", Store)
+    web.app.secret_key = "test-key"
+    client = web.app.test_client()
+    with client.session_transaction() as state:
+        state["viper_authenticated"] = True
+        state["csrf_token"] = "csrf"
+    return web, client
+
+
+TEST_CFG = dict(dashboard_user="operator", dashboard_password="secret", flask_secret_key="test-key",
+                slack_bot_token="xoxb", emailjs_service_id="s", emailjs_template_id="t", emailjs_public_key="k",
+                emailjs_to_email="env@example.com", emailjs_cc_emails=["cc@example.com"])
+
+
+def test_test_delivery_page_lists_saved_recipients(monkeypatch):
+    groups = [{"group_key": "commerce", "slack_recipients": ["U0AE968E7H6"], "slack_channels": ["C0123ABCD"],
+               "email_recipients": ["ops@example.com"]}]
+    _, client = _signed_in_client(monkeypatch, Config(**TEST_CFG), groups)
+    response = client.get("/test-delivery")
+    assert response.status_code == 200
+    for value in (b"U0AE968E7H6", b"C0123ABCD", b"ops@example.com", b"Send to all 3",
+                  b"No recipients saved for Enrichment"):
+        assert value in response.data
+
+
+def test_test_delivery_sends_to_each_recipient_and_reports_failures(monkeypatch):
+    groups = [{"group_key": "commerce", "slack_recipients": ["U1"], "slack_channels": ["C1"],
+               "email_recipients": ["ops@example.com"]}]
+    web, client = _signed_in_client(monkeypatch, Config(**TEST_CFG), groups)
+    slack_calls, email_calls = [], []
+
+    class Slack:
+        def __init__(self, token, users, channels):
+            self.users, self.channels = users, channels
+        def send(self, subject, body, details=None):
+            slack_calls.append((self.users, self.channels))
+            if self.channels:
+                raise RuntimeError("Slack delivery failed: channel C1: not_in_channel (invite the Viper bot to this channel)")
+
+    class Email:
+        def __init__(self, cfg):
+            email_calls.append((cfg.emailjs_to_email, cfg.emailjs_cc_emails))
+        def send(self, subject, body, details=None):
+            assert subject == "Viper Keeper test alert"
+
+    monkeypatch.setattr(web, "SlackWebAPINotifier", Slack)
+    monkeypatch.setattr(web, "EmailJSNotifier", Email)
+    response = client.post("/test-delivery", data={"csrf_token": "csrf", "group": "commerce"})
+    assert response.status_code == 200
+    assert slack_calls == [(["U1"], []), ([], ["C1"])]
+    assert email_calls == [("ops@example.com", [])]   # only the tested address; env CC left out
+    assert response.data.count(b"status s-ok\">Sent") == 2
+    assert b"not_in_channel (invite the Viper bot to this channel)" in response.data
+
+
+def test_test_delivery_checks_typed_ids_and_csrf(monkeypatch):
+    web, client = _signed_in_client(monkeypatch, Config(**{**TEST_CFG, "slack_bot_token": ""}), [])
+    bad = client.post("/test-delivery", data={"csrf_token": "csrf", "kind": "slack_user", "target": "@allen"})
+    assert b"Not a valid slack user ID" in bad.data
+    no_token = client.post("/test-delivery", data={"csrf_token": "csrf", "kind": "slack_user", "target": "U1"})
+    assert b"SLACK_BOT_TOKEN is not set" in no_token.data
+    assert client.post("/test-delivery", data={"csrf_token": "wrong", "kind": "email", "target": "a@b.co"}).status_code == 400
