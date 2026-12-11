@@ -199,13 +199,13 @@ def test_app_home_view_is_a_grid_of_site_cards_grouped_by_status():
     failing_card = sections[1]["fields"][0]["text"].split("\n")
     # Name drops the shared prefix but still links to the full site key's status API.
     assert failing_card[0] == "*<https://feed-g-anz.unbxd.io/api/ss-unbxd-ganz-Zamels123/catalog/status|ganz-Zamels123>*"
-    assert failing_card[1] == "anz-gcp  ·  :large_green_circle: INDEXED 200  ·  1 Dec  ·  every 30m"
-    assert failing_card[2] == ("<https://feed-g-anz.unbxd.io/api/zamels/catalog/delta/status|Delta> "
-                               ":red_circle: FAILED 400  ·  30 Nov  ·  every 15m")
+    assert failing_card[1] == "anz-gcp · :large_green_circle: INDEXED 200 · 1 Dec · every 30m"
+    assert failing_card[2] == ("<https://feed-g-anz.unbxd.io/api/zamels/catalog/delta/status|Δ> "
+                               ":red_circle: FAILED 400 · 30 Nov · every 15m")
     # In the Succeeded group the status is implied by the heading, and no delta line without delta.
     succeeded_card = next(s["fields"][0]["text"] for s in sections
                           if "fields" in s and "stancash456" in s["fields"][0]["text"])
-    assert succeeded_card.split("\n")[1] == "anz-gcp  ·  1 Dec  ·  every 30m"
+    assert succeeded_card.split("\n")[1] == "anz-gcp · 1 Dec · every 30m"
     assert "Delta" not in succeeded_card and "INDEXED" not in succeeded_card
     no_status_card = next(s["fields"][0]["text"] for s in sections if "fields" in s and "andamen" in s["fields"][0]["text"])
     assert ":warning: API unavailable" in no_status_card
@@ -222,7 +222,14 @@ def test_live_feed_keeps_newest_api_entry_and_adds_schedule_warning():
     assert row["api_status"] == "INDEXED"
     assert row["timestamp_ms"] == history[0]["timeStamp"]
     assert row["schedule"]["state"] == "missing"
-    assert "last INDEXED" in row["schedule"]["label"]
+    assert row["schedule"]["label"] == "No run for current schedule (4d ago)"
+
+
+def test_schedule_warning_same_day_does_not_repeat_api_time():
+    label = web._schedule_indicator_label(
+        "pending", int(datetime(2026, 12, 11, 15, 30, tzinfo=timezone.utc).timestamp() * 1000),
+        datetime(2026, 12, 11, 16, 0, tzinfo=timezone.utc), feed="full")
+    assert label == "Waiting for latest cron run"
 
 
 def test_live_feed_has_no_schedule_warning_for_current_slot():

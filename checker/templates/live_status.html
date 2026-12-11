@@ -59,14 +59,14 @@
             </td>
             <td data-l="Full feed">
               {{ status(row.state, (row.api_status or ('Unavailable' if row.error else 'No status')) ~ (' ' ~ row.code|string if row.code is not none else '')) }}
-              {% if row.timestamp_ms is not none %}<span class="sub"><time class="ist-api-time" data-ms="{{ row.timestamp_ms }}">{{ row.timestamp_ms }}</time> · newest API entry</span>{% endif %}
+              {% if row.timestamp_ms is not none %}<span class="sub"><time class="ist-api-time" data-ms="{{ row.timestamp_ms }}">{{ row.timestamp_ms }}</time></span>{% endif %}
               {% if row.schedule %}<span class="schedule-flag s-{{ 'warn' if row.schedule.state == 'pending' else 'bad' }}">{{ row.schedule.label }}</span>{% endif %}
               {% if row.detail and not row.schedule %}<span class="sub" title="{{ row.error }}">{{ row.detail }}</span>{% endif %}
             </td>
             <td data-l="Delta feed">
               {% if row.delta %}{% set d = row.delta %}
               {{ status(d.state, (d.api_status or ('Unavailable' if d.error else 'No status')) ~ (' ' ~ d.code|string if d.code is not none else '')) }}
-              {% if d.timestamp_ms is not none %}<span class="sub"><time class="ist-api-time" data-ms="{{ d.timestamp_ms }}">{{ d.timestamp_ms }}</time> · newest API entry</span>{% endif %}
+              {% if d.timestamp_ms is not none %}<span class="sub"><time class="ist-api-time" data-ms="{{ d.timestamp_ms }}">{{ d.timestamp_ms }}</time></span>{% endif %}
               {% if d.schedule %}<span class="schedule-flag s-{{ 'warn' if d.schedule.state == 'pending' else 'bad' }}">{{ d.schedule.label }}</span>{% elif d.detail and not d.schedule %}<span class="sub">{{ d.detail }}</span>{% endif %}
               {% else %}<span class="muted">Off</span>{% endif %}
             </td>

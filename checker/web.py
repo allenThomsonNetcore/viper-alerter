@@ -202,22 +202,22 @@ def _newest_api_snapshot(history: list[dict[str, Any]], url: str) -> dict[str, A
 
 
 def _schedule_indicator_label(sched: str, last_ok_ms: int | None, now: datetime, *, feed: str) -> str:
-    """Plain-language schedule warning shown beside the live API status."""
+    """Short schedule warning; the API row above already shows the newest entry time."""
     if sched == "pending":
-        lead = "Waiting for the next scheduled delta run" if feed == "delta" else "Waiting for the next scheduled run"
+        lead = "Waiting for this delta slot" if feed == "delta" else "Waiting for latest cron run"
     elif sched == "missing":
-        lead = "No delta indexing since the last expected run" if feed == "delta" else "No indexing for the current schedule"
+        lead = "No delta for current schedule" if feed == "delta" else "No run for current schedule"
     elif sched == "stuck":
-        lead = "Delta run is stuck past its allowed time" if feed == "delta" else "Run is stuck past its allowed time"
+        lead = "Delta stuck past allowed time" if feed == "delta" else "Stuck past allowed time"
     else:
-        lead = f"Scheduled {feed} state: {sched}"
+        lead = f"Schedule: {sched}"
     if last_ok_ms is None:
         return lead
     moment = datetime.fromtimestamp(last_ok_ms / 1000, timezone.utc).astimezone(IST)
     days = (now.astimezone(IST).date() - moment.date()).days
     if days > 0:
-        return f"{lead} · last INDEXED {moment.day} {moment:%b} ({days} day{'s' if days != 1 else ''} ago)"
-    return f"{lead} · last INDEXED today at {moment:%I:%M %p}".lstrip("0")
+        return f"{lead} ({days}d ago)"
+    return lead
 
 
 def _schedule_feed_indicator(site: Site, history: list[dict[str, Any]], cfg: Config,
@@ -656,20 +656,20 @@ def _display_name(site_key: str) -> str:
 
 
 def _app_home_field(row: dict[str, Any], group: str, now: datetime) -> str:
-    """One site as a small card: linked name, then region, (status), time and schedule, then delta if any."""
+    """One site as a small card: name, one status line, optional schedule note, then delta."""
     details = [row["region"]]
-    if group != "success" or row.get("error"):
+    if group != "success" or row.get("error") or row.get("schedule"):
         details.append(_feed_status(row))
     details += _feed_when(row, row.get("cron", ""), now)
-    lines = [f"*<{row['status_url']}|{_display_name(row['site_key'])}>*", "  ·  ".join(details)]
+    lines = [f"*<{row['status_url']}|{_display_name(row['site_key'])}>*", " · ".join(details)]
     if row.get("schedule"):
-        lines.append(f":warning: {row['schedule']['label']}")
+        lines.append(f"_{row['schedule']['label']}_")
     if row.get("delta"):
         delta = row["delta"]
-        lines.append("  ·  ".join([f"<{delta['status_url']}|Delta> {_feed_status(delta)}",
-                                   *_feed_when(delta, row.get("delta_cron", ""), now)]))
+        delta_bits = [f"<{delta['status_url']}|Δ> {_feed_status(delta)}", *_feed_when(delta, row.get("delta_cron", ""), now)]
+        lines.append(" · ".join(delta_bits))
         if delta.get("schedule"):
-            lines.append(f":warning: {delta['schedule']['label']}")
+            lines.append(f"_{delta['schedule']['label']}_")
     return "\n".join(lines)
 
 
