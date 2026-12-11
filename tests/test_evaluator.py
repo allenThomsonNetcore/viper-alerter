@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from checker.csv_loader import Site
-from checker.evaluator import evaluate
+from checker.evaluator import evaluate, open_schedule_windows
 
 UTC = timezone.utc
 T = datetime(2026, 10, 23, 6, 0, tzinfo=UTC)
@@ -73,3 +73,26 @@ def test_previous_run_and_utc():
     """UTC-aware scheduled timestamps remain stable."""
     old = datetime(2026, 10, 23, 3, 0, tzinfo=UTC)
     assert evaluate(SITE, [], datetime(2026, 10, 23, 6, 0, tzinfo=UTC), old, T)["state"] == "missing"
+
+
+def test_long_cron_windows_stay_previous_and_latest():
+    """A cron longer than the allowance still scores the previous and latest runs."""
+    now = datetime(2026, 10, 23, 8, 0, tzinfo=UTC)
+    windows = open_schedule_windows(SITE, now, 15)
+    assert [start for start, _ in windows] == [
+        datetime(2026, 10, 23, 3, 0, tzinfo=UTC),
+        datetime(2026, 10, 23, 6, 0, tzinfo=UTC),
+    ]
+
+
+def test_hourly_run_stays_open_until_the_allowance_ends():
+    """An hourly run with no upload is still scored after newer hours have started."""
+    site = Site("pharmacy", "sg", "0 * * * *", 120)
+    scheduled = datetime(2026, 12, 7, 14, 0, tzinfo=UTC)  # 7:30 pm IST
+    during = datetime(2026, 12, 7, 15, 30, tzinfo=UTC)  # 9:00 pm IST, deadline is 9:45
+    after = datetime(2026, 12, 7, 16, 30, tzinfo=UTC)  # 10:00 pm IST
+    assert scheduled in [start for start, _ in open_schedule_windows(site, during, 15)]
+    assert evaluate(site, [], during, scheduled, scheduled + timedelta(hours=1), 15)["state"] == "pending"
+    assert scheduled in [start for start, _ in open_schedule_windows(site, after, 15)]
+    assert datetime(2026, 12, 7, 13, 0, tzinfo=UTC) not in [start for start, _ in open_schedule_windows(site, after, 15)]
+    assert evaluate(site, [], after, scheduled, scheduled + timedelta(hours=1), 15)["state"] == "missing"

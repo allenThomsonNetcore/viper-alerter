@@ -12,7 +12,7 @@ from typing import Any
 from checker.config import Config
 from checker.csv_loader import LocalLoader, ObjectStorageLoader, GoogleSheetLoader, merge_site_configs, parse_sites
 from checker.emailjs_notifier import EmailJSNotifier
-from checker.evaluator import evaluate, evaluate_delta, schedule_times
+from checker.evaluator import evaluate, evaluate_delta, open_schedule_windows, schedule_times
 from checker.notifiers import (SlackWebhookNotifier, SlackWebAPINotifier, alert_text, delta_alert_text,
                                expected_cause, format_epoch_ms_ist, format_ist)
 from checker.status_client import StatusClient, status_url as build_status_url
@@ -350,13 +350,11 @@ def run_checks(cfg: Config, *, now: datetime | None = None, group: str = "all") 
             continue
 
         history = result_or_error
-        previous, latest, following = schedule_times(site, checked_at)
         status_url = f"https://{cfg.region_hosts[site.region]}/api/{site.site_key}/catalog/status"
-        scheduled_windows = ((previous, latest), (latest, following))
+        scheduled_windows = open_schedule_windows(site, checked_at, cfg.buffer_minutes)
         evaluated = [evaluate(site, history, checked_at, scheduled, boundary,
                               cfg.buffer_minutes, cfg.timestamp_semantics)
                      for scheduled, boundary in scheduled_windows]
-        newer_success = evaluated[1].get("state") == "ok"
         for window_index, ((scheduled, boundary), result) in enumerate(zip(scheduled_windows, evaluated)):
             state = result["state"]
             entry = result.get("latest_entry") or {}
@@ -388,18 +386,23 @@ def run_checks(cfg: Config, *, now: datetime | None = None, group: str = "all") 
                 run_record["alert_episode_key"] = episode_key
                 recovery_key = _digest([episode_key, "recovered"])
                 already_recovered = bool(store.get_delivery(recovery_key))
-                recovered_by_newer_run = window_index == 0 and newer_success
+                later_success = next(
+                    ((scheduled_windows[later][0], evaluated[later].get("latest_entry") or {})
+                     for later in range(window_index + 1, len(evaluated))
+                     if evaluated[later].get("state") == "ok"),
+                    None)
                 if already_recovered:
                     run_record["alert_sent"] = True
                     run_record["recovered_by_scheduled_time"] = (
                         prior_run.get("recovered_by_scheduled_time") if prior_run else None)
-                elif recovered_by_newer_run:
-                    run_record["recovered_by_scheduled_time"] = latest.isoformat()
+                elif later_success:
+                    recovered_scheduled, recovered_entry = later_success
+                    run_record["recovered_by_scheduled_time"] = recovered_scheduled.isoformat()
                     try:
                         sent = _send_recovery(
                             store, notifiers, site=site, incident_state=state,
-                            incident_scheduled=scheduled, recovered_scheduled=latest,
-                            latest_entry=evaluated[1].get("latest_entry") or {},
+                            incident_scheduled=scheduled, recovered_scheduled=recovered_scheduled,
+                            latest_entry=recovered_entry,
                             checked_at=checked_at, episode_key=episode_key,
                             status_url=status_url, dry_run=cfg.dry_run,
                             email_recipients=group_settings.get("enrichment" if site.app == "enrichment" else "commerce", {}).get("email_recipients", []))

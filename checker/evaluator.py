@@ -39,6 +39,30 @@ def schedule_times(site: Site, now: datetime) -> tuple[datetime, datetime, datet
     return previous, latest, following
 
 
+def open_schedule_windows(site: Site, now: datetime, buffer_minutes: int = 15
+                          ) -> list[tuple[datetime, datetime]]:
+    """Return every scheduled run still inside its allowance, plus the newest one past it.
+
+    Scoring only the previous and latest runs drops a short cron before
+    max_duration plus buffer elapses, so a silent run stays pending and never
+    alerts. The extra run past the deadline is what flips that run to missing.
+    """
+    now = now.astimezone(UTC)
+    _, latest, following = schedule_times(site, now)
+    allowance = timedelta(minutes=site.max_duration_minutes + buffer_minutes)
+    slots = [latest]
+    cursor = latest
+    while len(slots) < 500:
+        older = croniter(site.cron, cursor).get_prev(datetime).replace(tzinfo=UTC)
+        slots.append(older)
+        if older + allowance < now:
+            break
+        cursor = older
+    slots.reverse()
+    return [(scheduled, slots[index + 1] if index + 1 < len(slots) else following)
+            for index, scheduled in enumerate(slots)]
+
+
 def evaluate(site: Site, history: list[dict[str, Any]], now: datetime, scheduled_time: datetime,
              next_scheduled_time: datetime, buffer_minutes: int = 15,
              timestamp_semantics: str = "finish") -> dict[str, Any]:
