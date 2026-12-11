@@ -7,7 +7,7 @@
   <section class="heading">
     <div class="heading-text">
       <h1 data-refresh-region="headline">{{ headline }}</h1>
-      <p class="heading-sub" data-refresh-region="fetched-at">Newest entry from each site's status APIs, fetched <time class="ist-time" data-utc="{{ refreshed_at }}">{{ refreshed_at }}</time></p>
+      <p class="heading-sub" data-refresh-region="fetched-at">Newest entry from each site's status APIs, with a schedule warning when indexing is overdue, fetched <time class="ist-time" data-utc="{{ refreshed_at }}">{{ refreshed_at }}</time></p>
     </div>
     <div class="controls">
       <span class="refresh"><span class="refresh-dot" data-refresh-dot></span><span data-refresh-status>Refreshes every 60s</span><button class="link-button" type="button" data-refresh-toggle>Pause</button></span>
@@ -59,13 +59,15 @@
             </td>
             <td data-l="Full feed">
               {{ status(row.state, (row.api_status or ('Unavailable' if row.error else 'No status')) ~ (' ' ~ row.code|string if row.code is not none else '')) }}
-              {% if row.timestamp_ms is not none %}<span class="sub"><time class="ist-api-time" data-ms="{{ row.timestamp_ms }}">{{ row.timestamp_ms }}</time></span>{% endif %}
-              {% if row.detail %}<span class="sub" title="{{ row.error }}">{{ row.detail }}</span>{% endif %}
+              {% if row.timestamp_ms is not none %}<span class="sub"><time class="ist-api-time" data-ms="{{ row.timestamp_ms }}">{{ row.timestamp_ms }}</time> · newest API entry</span>{% endif %}
+              {% if row.schedule %}<span class="schedule-flag s-{{ 'warn' if row.schedule.state == 'pending' else 'bad' }}">{{ row.schedule.label }}</span>{% endif %}
+              {% if row.detail and not row.schedule %}<span class="sub" title="{{ row.error }}">{{ row.detail }}</span>{% endif %}
             </td>
             <td data-l="Delta feed">
               {% if row.delta %}{% set d = row.delta %}
               {{ status(d.state, (d.api_status or ('Unavailable' if d.error else 'No status')) ~ (' ' ~ d.code|string if d.code is not none else '')) }}
-              {% if d.timestamp_ms is not none %}<span class="sub"><time class="ist-api-time" data-ms="{{ d.timestamp_ms }}">{{ d.timestamp_ms }}</time></span>{% elif d.detail %}<span class="sub">{{ d.detail }}</span>{% endif %}
+              {% if d.timestamp_ms is not none %}<span class="sub"><time class="ist-api-time" data-ms="{{ d.timestamp_ms }}">{{ d.timestamp_ms }}</time> · newest API entry</span>{% endif %}
+              {% if d.schedule %}<span class="schedule-flag s-{{ 'warn' if d.schedule.state == 'pending' else 'bad' }}">{{ d.schedule.label }}</span>{% elif d.detail and not d.schedule %}<span class="sub">{{ d.detail }}</span>{% endif %}
               {% else %}<span class="muted">Off</span>{% endif %}
             </td>
             <td class="actions-cell" data-l="Links">
@@ -83,7 +85,7 @@
     {% else %}
     <div class="empty"><h3>No valid sites found</h3><p>Check the site CSV and the dashboard site list.</p></div>
     {% endif %}
-    <p class="footnote">Fetched straight from the platform when the page loads, not from Viper Keeper's checks. API timestamps are IST.</p>
+    <p class="footnote">Full and delta columns show the newest status API entry (same as opening the API). Schedule warnings use each site's cron and max duration from config, like the checker.</p>
   </section>
 </main>
 {% endblock %}

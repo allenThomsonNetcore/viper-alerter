@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import time
+from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 from checker import service, web
@@ -208,6 +209,30 @@ def test_app_home_view_is_a_grid_of_site_cards_grouped_by_status():
     assert "Delta" not in succeeded_card and "INDEXED" not in succeeded_card
     no_status_card = next(s["fields"][0]["text"] for s in sections if "fields" in s and "andamen" in s["fields"][0]["text"])
     assert ":warning: API unavailable" in no_status_card
+
+
+def test_live_feed_keeps_newest_api_entry_and_adds_schedule_warning():
+    site = Site("ss-unbxd-aapac-prod-bigPharmacy69661758605295", "sg", "0 * * * *", 120, "v1", "shopify")
+    indexed_at = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    history = [{"status": "INDEXED", "code": 200, "timeStamp": int(indexed_at.timestamp() * 1000)}]
+    cfg = Config(buffer_minutes=15, region_hosts={"sg": "feed-g-apac.unbxd.io"})
+    now = datetime(2026, 12, 11, 14, 0, tzinfo=timezone.utc)
+    row = web._live_feed_row(site, history, cfg, "https://example/status", "full", now=now)
+    assert row["state"] == "success"
+    assert row["api_status"] == "INDEXED"
+    assert row["timestamp_ms"] == history[0]["timeStamp"]
+    assert row["schedule"]["state"] == "missing"
+    assert "last INDEXED" in row["schedule"]["label"]
+
+
+def test_live_feed_has_no_schedule_warning_for_current_slot():
+    site = Site("ss-unbxd-aapac-prod-bigPharmacy69661758605295", "sg", "0 * * * *", 120, "v1", "shopify")
+    scheduled = datetime(2026, 12, 11, 14, 0, tzinfo=timezone.utc)
+    history = [{"status": "INDEXED", "code": 200, "timeStamp": int(scheduled.replace(minute=10).timestamp() * 1000)}]
+    cfg = Config(buffer_minutes=15, region_hosts={"sg": "feed-g-apac.unbxd.io"})
+    row = web._live_feed_row(site, history, cfg, "https://example/status", "full", now=scheduled.replace(minute=20))
+    assert row["state"] == "success"
+    assert "schedule" not in row
 
 
 def test_short_cron_and_feed_time():

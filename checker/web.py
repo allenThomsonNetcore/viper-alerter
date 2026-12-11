@@ -25,6 +25,7 @@ from checker.config import Config, load_config
 from checker.csv_loader import (SITE_FIELDS, GoogleSheetLoader, LocalLoader, ObjectStorageLoader, Site,
                                 describe_cron, merge_site_configs, parse_sites, site_config_record)
 from checker.emailjs_notifier import EmailJSNotifier
+from checker.evaluator import evaluate, evaluate_delta, open_schedule_windows, schedule_times
 from checker.notifiers import IST, SlackWebAPINotifier, format_epoch_ms_ist, format_ist
 from checker.service import run_checks
 from checker.status_client import StatusClient, status_url
@@ -139,43 +140,159 @@ def _configured_sites(cfg, store: SupabaseStore | None = None) -> list[Site]:
     return sites
 
 
+def _newest_success_timestamp_ms(history: list[dict[str, Any]]) -> int | None:
+    """Newest INDEXED timestamp in the feed history, if any."""
+    best: int | None = None
+    for entry in history:
+        try:
+            ts = int(float(entry["timeStamp"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        status = str(entry.get("status", "")).upper()
+        code = entry.get("code")
+        if status in {"INDEXED", "SUCCESS", "SUCCEEDED"} and code in (None, 200):
+            if best is None or ts > best:
+                best = ts
+    return best
+
+
+_SCHEDULED_SEVERITY = {"rejected": 0, "failed": 1, "stuck": 2, "missing": 3, "unknown": 4, "pending": 5, "ok": 6}
+
+
+def _worst_scheduled_full_result(site: Site, history: list[dict[str, Any]], cfg: Config,
+                                 *, now: datetime) -> dict[str, Any]:
+    """Worst evaluator state across every cron slot still inside its allowance."""
+    windows = open_schedule_windows(site, now, cfg.buffer_minutes)
+    results = [evaluate(site, history, now, scheduled, boundary,
+                        cfg.buffer_minutes, cfg.timestamp_semantics)
+               for scheduled, boundary in windows]
+    return min(results, key=lambda row: _SCHEDULED_SEVERITY.get(row["state"], 99))
+
+
+SCHEDULE_ALERT_STATES = {"failed", "rejected", "stuck", "missing", "unknown"}
+
+
+def _entry_live_snapshot(entry: dict[str, Any], url: str, *, empty_history: bool) -> dict[str, Any]:
+    """Map one API history entry to the live-status shape."""
+    raw_status = str(entry.get("status", "")).upper()
+    code = entry.get("code")
+    if raw_status in {"INDEXING", "PROCESSING", "IN_PROGRESS", "ACCEPTED", "QUEUED"}:
+        state = "indexing"
+    elif raw_status == "REJECTED":
+        state = "rejected"
+    elif raw_status in {"INDEXED", "SUCCESS", "SUCCEEDED"} and code in (None, 200):
+        state = "success"
+    elif raw_status in {"FAILED", "ERROR", "ABORTED"} or (code is not None and code != 200 and raw_status):
+        state = "failure"
+    else:
+        state = "no_status"
+    return {"state": state, "api_status": entry.get("status", ""), "code": code,
+            "timestamp_ms": entry.get("timeStamp"), "status_url": url, "error": "",
+            "detail": "" if raw_status else "Latest entry has no status field" if entry else (
+                "API returned an empty history" if empty_history else "")}
+
+
+def _newest_api_snapshot(history: list[dict[str, Any]], url: str) -> dict[str, Any]:
+    """Newest status API history entry, unchanged from the original live status page."""
+    if not history:
+        return {"state": "no_status", "api_status": "", "code": None, "timestamp_ms": None,
+                "status_url": url, "error": "", "detail": "API returned an empty history"}
+    latest = max(history, key=lambda entry: _timestamp_value(entry.get("timeStamp")))
+    return _entry_live_snapshot(latest, url, empty_history=False)
+
+
+def _schedule_indicator_label(sched: str, last_ok_ms: int | None, now: datetime, *, feed: str) -> str:
+    """Plain-language schedule warning shown beside the live API status."""
+    if sched == "pending":
+        lead = "Waiting for the next scheduled delta run" if feed == "delta" else "Waiting for the next scheduled run"
+    elif sched == "missing":
+        lead = "No delta indexing since the last expected run" if feed == "delta" else "No indexing for the current schedule"
+    elif sched == "stuck":
+        lead = "Delta run is stuck past its allowed time" if feed == "delta" else "Run is stuck past its allowed time"
+    else:
+        lead = f"Scheduled {feed} state: {sched}"
+    if last_ok_ms is None:
+        return lead
+    moment = datetime.fromtimestamp(last_ok_ms / 1000, timezone.utc).astimezone(IST)
+    days = (now.astimezone(IST).date() - moment.date()).days
+    if days > 0:
+        return f"{lead} · last INDEXED {moment.day} {moment:%b} ({days} day{'s' if days != 1 else ''} ago)"
+    return f"{lead} · last INDEXED today at {moment:%I:%M %p}".lstrip("0")
+
+
+def _schedule_feed_indicator(site: Site, history: list[dict[str, Any]], cfg: Config,
+                             *, now: datetime | None = None) -> dict[str, Any] | None:
+    """Cron check alongside live API data; None when the current schedule slot is healthy."""
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    _, latest, following = schedule_times(site, now)
+    latest_result = evaluate(site, history, now, latest, following,
+                             cfg.buffer_minutes, cfg.timestamp_semantics)
+    if latest_result["state"] == "ok":
+        return None
+    worst = _worst_scheduled_full_result(site, history, cfg, now=now)
+    sched = worst["state"]
+    if sched == "ok":
+        return None
+    last_ok = _newest_success_timestamp_ms(history)
+    return {"state": sched, "label": _schedule_indicator_label(sched, last_ok, now, feed="full"),
+            "last_success_ms": last_ok, "overdue_minutes": worst.get("overdue_minutes", 0)}
+
+
+def _schedule_delta_indicator(site: Site, history: list[dict[str, Any]], cfg: Config,
+                              *, now: datetime | None = None) -> dict[str, Any] | None:
+    """Delta cron check alongside live API data."""
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    result = evaluate_delta(site, history, now, cfg.buffer_minutes)
+    if result["state"] == "ok":
+        return None
+    last_ok = _newest_success_timestamp_ms(history)
+    sched = result["state"]
+    return {"state": sched, "label": _schedule_indicator_label(sched, last_ok, now, feed="delta"),
+            "last_success_ms": last_ok, "overdue_minutes": result.get("overdue_minutes", 0)}
+
+
+def _live_feed_row(site: Site, history: list[dict[str, Any]], cfg: Config, url: str, feed: str,
+                   *, now: datetime | None = None) -> dict[str, Any]:
+    """Live API snapshot plus an optional schedule indicator."""
+    row = _newest_api_snapshot(history, url)
+    indicator = (_schedule_delta_indicator if feed == "delta" else _schedule_feed_indicator)(
+        site, history, cfg, now=now)
+    if indicator:
+        row["schedule"] = indicator
+    return row
+
+
 def _live_sites(cfg, store: SupabaseStore | None = None) -> list[dict[str, Any]]:
     """Read configured sites and fetch their current status API snapshots."""
     sites = _configured_sites(cfg, store)
 
     client = StatusClient(cfg.request_timeout, retries=1)
 
-    def snapshot(site, feed: str) -> dict[str, Any]:
-        url = status_url(cfg.region_hosts[site.region], site.site_key, feed)
-        try:
-            history = client.fetch(cfg.region_hosts[site.region], site.site_key, feed)
-        except Exception as exc:
-            return {"state": "no_status", "api_status": "", "code": None, "timestamp_ms": None,
-                    "status_url": url, "error": str(exc), "detail": "Could not fetch the status API"}
-        latest = max(history, key=lambda entry: _timestamp_value(entry.get("timeStamp")), default=None)
-        raw_status = str((latest or {}).get("status", "")).upper()
-        code = (latest or {}).get("code")
-        if raw_status in {"INDEXING", "PROCESSING", "IN_PROGRESS", "ACCEPTED", "QUEUED"}:
-            state = "indexing"
-        elif raw_status == "REJECTED":
-            state = "rejected"
-        elif raw_status in {"INDEXED", "SUCCESS", "SUCCEEDED"} and code in (None, 200):
-            state = "success"
-        elif raw_status in {"FAILED", "ERROR", "ABORTED"} or (code is not None and code != 200 and raw_status):
-            state = "failure"
-        else:
-            state = "no_status"
-        return {"state": state, "api_status": (latest or {}).get("status", ""),
-                "code": code, "timestamp_ms": (latest or {}).get("timeStamp"),
-                "status_url": url, "error": "",
-                "detail": "API returned an empty history" if not history else ("Latest entry has no status field" if not raw_status else "")}
-
     def fetch(site):
+        url = status_url(cfg.region_hosts[site.region], site.site_key, "full")
+        try:
+            history = client.fetch(cfg.region_hosts[site.region], site.site_key, "full")
+        except Exception as exc:
+            full = {"state": "no_status", "api_status": "", "code": None, "timestamp_ms": None,
+                    "status_url": url, "error": str(exc), "detail": "Could not fetch the status API"}
+        else:
+            full = _live_feed_row(site, history, cfg, url, "full")
         row = {"site_key": site.site_key, "region": site.region, "version": site.version, "app": site.app,
                "cron": site.cron, "cron_description": describe_cron(site.cron),
                "delta_cron": site.delta_cron, "delta_cron_description": describe_cron(site.delta_cron) if site.delta else "",
-               **snapshot(site, "full")}
-        row["delta"] = snapshot(site, "delta") if site.delta else None
+               **full}
+        if site.delta:
+            delta_url = status_url(cfg.region_hosts[site.region], site.site_key, "delta")
+            try:
+                delta_history = client.fetch(cfg.region_hosts[site.region], site.site_key, "delta")
+            except Exception as exc:
+                row["delta"] = {"state": "no_status", "api_status": "", "code": None, "timestamp_ms": None,
+                                "status_url": delta_url, "error": str(exc),
+                                "detail": "Could not fetch the delta status API"}
+            else:
+                row["delta"] = _live_feed_row(site, delta_history, cfg, delta_url, "delta")
+        else:
+            row["delta"] = None
         return row
 
     rows = []
@@ -257,7 +374,7 @@ def _overview_headline(counts: dict[str, int], total: int) -> str:
 
 
 def _live_headline(counts: dict[str, int], total: int) -> str:
-    """The live page title states what the status APIs report right now."""
+    """The live page title reflects API failures and schedule indicators."""
     if total == 0:
         return "No sites are configured"
     if counts["attention"]:
@@ -545,10 +662,14 @@ def _app_home_field(row: dict[str, Any], group: str, now: datetime) -> str:
         details.append(_feed_status(row))
     details += _feed_when(row, row.get("cron", ""), now)
     lines = [f"*<{row['status_url']}|{_display_name(row['site_key'])}>*", "  ·  ".join(details)]
+    if row.get("schedule"):
+        lines.append(f":warning: {row['schedule']['label']}")
     if row.get("delta"):
         delta = row["delta"]
         lines.append("  ·  ".join([f"<{delta['status_url']}|Delta> {_feed_status(delta)}",
                                    *_feed_when(delta, row.get("delta_cron", ""), now)]))
+        if delta.get("schedule"):
+            lines.append(f":warning: {delta['schedule']['label']}")
     return "\n".join(lines)
 
 
@@ -559,8 +680,8 @@ def _app_home_view(overview: dict[str, Any], dashboard_url: str) -> dict[str, An
     blocks: list[dict[str, Any]] = [
         {"type": "header", "text": {"type": "plain_text", "text": overview["headline"]}},
         {"type": "context", "elements": [{"type": "mrkdwn", "text":
-            f"Live from the status APIs at {_slack_time(fetched_at)}  ·  Reopen this tab to refresh  ·  "
-            "Times IST, schedules UTC"}]},
+            f"Live from the status APIs at {_slack_time(fetched_at)}  ·  Schedule warnings when a cron slot is late  ·  "
+            "Reopen to refresh  ·  Times IST, schedules UTC"}]},
     ]
     if dashboard_url:
         blocks.append({"type": "actions", "elements": [
@@ -995,9 +1116,16 @@ def _live_overview(cfg, store) -> dict[str, Any]:
     """Live status API results for every site, grouped; shared by the Live status page and Slack Home."""
     rows = _live_sites(cfg, store)
     for row in rows:
-        delta_state = row["delta"]["state"] if row.get("delta") else None
+        delta = row.get("delta") or {}
+        delta_state = delta.get("state")
+        schedule = row.get("schedule") or {}
+        delta_schedule = delta.get("schedule") or {}
         row["app_group"] = "enrichment" if row["app"] == "enrichment" else "commerce"
+        schedule_bad = (schedule.get("state") in SCHEDULE_ALERT_STATES
+                        or delta_schedule.get("state") in SCHEDULE_ALERT_STATES)
         if row["state"] in {"failure", "rejected"} or delta_state in {"failure", "rejected"}:
+            row["group"] = "attention"
+        elif schedule_bad:
             row["group"] = "attention"
         elif row["state"] == "indexing" or delta_state == "indexing":
             row["group"] = "indexing"

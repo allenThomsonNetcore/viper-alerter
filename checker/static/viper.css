@@ -174,6 +174,9 @@ tr[hidden] { display: none; }
 .site-link { display: block; max-width: 320px; color: var(--ink); font-weight: 800; overflow-wrap: anywhere; }
 .site-link:hover { color: var(--brand); }
 .sub { display: block; margin-top: 3px; color: var(--muted); font-size: 13px; }
+.schedule-flag { display: block; margin-top: 6px; font-size: 13px; line-height: 1.35; }
+.schedule-flag.s-warn { color: var(--warn); }
+.schedule-flag.s-bad { color: var(--bad); }
 .meta { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 4px; color: var(--muted); font-size: 13px; }
 .app-name { color: var(--brand); font-weight: 700; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 13px; font-weight: 700; }

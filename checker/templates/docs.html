@@ -85,7 +85,7 @@
 
       <section id="slack" class="docs-section">
         <h2>Slack commands</h2>
-        <p>Open the Viper Keeper app in Slack and its <strong>Home</strong> tab lists every site's current full and delta status straight from the status APIs, with their cron schedules and links to those APIs. It fetches live each time you open it (reusing the result for up to a minute), like the Live status page.</p>
+        <p>Open the Viper Keeper app in Slack and its <strong>Home</strong> tab shows the <strong>newest status API entry</strong> for each site (full and delta), plus a schedule warning when a cron slot is overdue even if history still shows an older <code>INDEXED</code> row. Data is fetched when you open Home (reused for up to a minute), matching the <a href="/live-status">Live status</a> page.</p>
         <p>Anyone in the workspace can use <code>/viper-check</code>. Replies appear where the command was typed: in a channel everyone there sees them, in a DM they stay in that DM. Mistyped commands get a usage hint only you can see.</p>
         <div class="table-wrap">
           <table>
